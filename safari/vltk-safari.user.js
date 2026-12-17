@@ -1,22 +1,23 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      0.3.1
-// @description  Chan doan frame + thu 1 lenh doc vo hai (danh sach boss nho). Chua chay Auto.
+// @version      0.4.0
+// @description  Chan doan + thu lenh + thu mang GM/nap Blob tu top. Chua chay Auto.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*
 // @match        https://*.vltkh5.zagoo.vn/*
 // @match        https://vltk-h5.z-cdn.me/*
 // @run-at       document-end
-// @inject-into  page
-// @grant        none
+// @inject-into  content
+// @grant        GM.xmlHttpRequest
+// @grant        GM_xmlhttpRequest
 // @updateURL    https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.meta.js
 // @downloadURL  https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.user.js
 // ==/UserScript==
 
-(() => {
+function PAGE(ENV) {
   'use strict';
-  const VERSION = '0.3.1';
+  const VERSION = '0.4.0';
   const STABLE_USER = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.user.js';
   const STABLE_META = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.meta.js';
   const HEALTH = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/health';
@@ -28,8 +29,8 @@
       return u.protocol === 'https:' && (!u.port || u.port === '443') && okHost(u.hostname);
     } catch { return false; }
   };
-  if (!allowed(location.href) || window.__vltkSafariProbeV3 || window.__vltkSafariProbeV31) return;
-  window.__vltkSafariProbeV31 = window.__vltkSafariProbeV3 = true;
+  if (!allowed(location.href) || window.__vltkSafariProbeV4) return;
+  window.__vltkSafariProbeV4 = true;
   const isTop = window === window.top;
   const hex = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => b.toString(16).padStart(2, '0')).join('');
   const frameId = hex(8);
@@ -105,6 +106,53 @@
   const RESULT_ENUMS = { eval: ['ok', 'blocked'], blob: ['ok', 'blocked', 'timeout'], fetch: ['ok', 'csp', 'blocked'], game: ['unavailable', 'offline', 'sent', 'error'] };
   const validResult = r => r && Object.entries(RESULT_ENUMS).every(([k, v]) => v.includes(r[k])) &&
     typeof r.connectedAfter === 'boolean' && typeof r.changed === 'boolean' && Number.isInteger(r.missions) && r.missions >= -1 && r.missions < 1000;
+
+  // ---- Network via Userscripts content world (GM.xmlHttpRequest), bridged with string CustomEvents ----
+  const gmCall = (method, path) => new Promise(resolve => {
+    const nonce = hex(8);
+    const onRes = e => {
+      let d; try { d = JSON.parse(e.detail); } catch { return; }
+      if (d?.nonce !== nonce) return;
+      document.removeEventListener('vltk-gm-res-v4', onRes); clearTimeout(t); resolve(d);
+    };
+    const t = setTimeout(() => { document.removeEventListener('vltk-gm-res-v4', onRes); resolve({ nonce, error: 'timeout' }); }, 15000);
+    document.addEventListener('vltk-gm-res-v4', onRes);
+    document.dispatchEvent(new CustomEvent('vltk-gm-req-v4', { detail: JSON.stringify({ nonce, method, path }) }));
+  });
+  const gmOk = d => d && d.status === 200 && typeof d.text === 'string' && d.text.includes('"service":"vltk-commercial"');
+  let gmState = null, closureState = null, gameFrame = null;
+  const runGm = async () => {
+    if (!ENV.gm) { gmState = { get: 'none', post: 'none' }; return; }
+    const [g, p] = await Promise.all([gmCall('GET', 'health'), gmCall('POST', 'health')]);
+    gmState = { get: gmOk(g) ? 'ok' : g?.error === 'timeout' ? 'timeout' : 'fail', post: gmOk(p) ? 'ok' : p?.error === 'timeout' ? 'timeout' : 'fail' };
+  };
+  // Top -> game frame code delivery (the path a decrypted engine will take): exact targetOrigin, Blob, closure-private value.
+  const runClosure = () => new Promise(resolve => {
+    if (!gameFrame) { closureState = 'noframe'; return resolve(); }
+    const nonce = hex(8);
+    const code = '(()=>{const secret="' + nonce + '";window.__vltkClosureV4=()=>secret.length;})();';
+    const onMsg = e => {
+      if (e.source !== gameFrame.win || e.origin !== gameFrame.origin || e.data?.type !== 'vltk-closure-result-v4' || e.data.nonce !== nonce) return;
+      window.removeEventListener('message', onMsg); clearTimeout(t);
+      closureState = ['ok', 'blocked', 'leak'].includes(e.data.result) ? e.data.result : 'blocked'; resolve();
+    };
+    const t = setTimeout(() => { window.removeEventListener('message', onMsg); closureState = 'timeout'; resolve(); }, 8000);
+    window.addEventListener('message', onMsg);
+    gameFrame.win.postMessage({ type: 'vltk-closure-v4', nonce, code }, gameFrame.origin);
+  });
+  const runClosureInFrame = async (code, nonce) => {
+    try {
+      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      const s = document.createElement('script'); s.src = url;
+      await new Promise(res => { s.onload = res; s.onerror = res; setTimeout(res, 3000); (document.head || document.documentElement).append(s); });
+      s.remove(); URL.revokeObjectURL(url);
+      const fn = window.__vltkClosureV4;
+      const ok = typeof fn === 'function' && fn() === 16;
+      const leak = typeof window.secret !== 'undefined';
+      try { delete window.__vltkClosureV4; } catch { /* ignore */ }
+      return ok ? (leak ? 'leak' : 'ok') : 'blocked';
+    } catch { return 'blocked'; }
+  };
 
   // ---- Update channel (top frame only; GitHub raw, never our backend; cached 6h, manual button forces) ----
   const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number);
@@ -196,7 +244,11 @@
     children.filter(r => r.world !== 'page').forEach(r => hints.add('Iframe ' + r.host + ' world=' + r.world + ': cần xem lại cách tiêm.'));
     if (world !== 'page') hints.add('Script top không ở page world.');
     if (hints.size) lines.push('Gợi ý:', ...[...hints].slice(0, 4).map(h => '- ' + h));
-    lines.push(...testText(), ...updateText());
+    const mark = v => v === 'ok' ? '✓' : v === 'none' ? '✗ không có GM' : v === 'timeout' ? '✗ hết giờ' : v === 'leak' ? '✗ lộ biến' : v === 'noframe' ? '? chưa thấy frame game' : '✗';
+    const extra = [];
+    if (gmState) extra.push(' Mạng GM: GET ' + mark(gmState.get) + ' · POST ' + mark(gmState.post) + (ENV.wrapperWorld ? ' · vùng ' + ENV.wrapperWorld : ''));
+    if (closureState) extra.push(' Nạp top→frame (Blob): ' + mark(closureState));
+    lines.push(...testText(), ...extra, ...updateText());
     if (updBtn) updBtn.textContent = latest && newer(latest, VERSION) ? 'Cập nhật v' + latest : 'Cập nhật';
     lines.push('Chỉ kiểm tra · chưa chạy Auto');
     summary.textContent = lines.join('\n');
@@ -232,10 +284,13 @@
         return;
       }
       accept(d, new URL(e.origin).hostname);
+      if (d?.type === 'vltk-safari-probe-v3' && d.action === true && !d.main) gameFrame = { win: e.source, origin: e.origin };
       return;
     }
     if (isTop || e.source !== window.top) return;
     if (d?.type === 'vltk-safari-probe-sample-v3') arm();
+    if (d?.type === 'vltk-closure-v4' && /^[a-f0-9]{16}$/.test(d.nonce) && typeof d.code === 'string' && d.code.length < 4096 && window.Action)
+      window.top.postMessage({ type: 'vltk-closure-result-v4', nonce: d.nonce, result: await runClosureInFrame(d.code, d.nonce) }, e.origin);
     // Only the frame that actually owns the runtime answers; one run at a time.
     if (d?.type === 'vltk-safari-probe-test-v3' && /^[a-f0-9]{16}$/.test(d.nonce) && window.Action && !testing) {
       testing = true;
@@ -246,7 +301,8 @@
   const check = () => { records.clear(); arm(); eachFrame(f => f.postMessage({ type: 'vltk-safari-probe-sample-v3' }, '*')); render(); };
   const test = async () => {
     if (Date.now() - lastTest < 10000) return; // manual, rate-limited: at most one game request per 10s
-    lastTest = Date.now(); testState = 'running'; testBtn.disabled = true; render();
+    lastTest = Date.now(); testState = 'running'; gmState = closureState = null; testBtn.disabled = true; render();
+    runGm().then(render); runClosure().then(render);
     if (window.Action) { testState = await runTest(); testBtn.disabled = false; render(); return; }
     testNonce = hex(8);
     const nonce = testNonce;
@@ -274,4 +330,40 @@
     else { records.clear(); arm(); }
   });
   window.addEventListener('pagehide', () => clearInterval(timer), { once: true });
+}
+
+(() => {
+  'use strict';
+  // Content-world wrapper: owns GM.xmlHttpRequest, injects the page-world probe, relays only allowlisted requests.
+  if (window.__vltkSafariWrapV4) return;
+  window.__vltkSafariWrapV4 = true;
+  const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/';
+  const PATHS = ['health'];
+  let gm = null;
+  try { if (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function') gm = o => GM.xmlHttpRequest(o); } catch { /* ignore */ }
+  try { if (!gm && typeof GM_xmlhttpRequest === 'function') gm = o => GM_xmlhttpRequest(o); } catch { /* ignore */ }
+  const pageVisible = (() => {
+    const k = '__vltkWrapWorld' + Math.random().toString(36).slice(2);
+    try { const s = document.createElement('script'); s.textContent = 'window["' + k + '"]=1;'; (document.head || document.documentElement).append(s); s.remove(); } catch { return 'blocked'; }
+    const seen = window[k] === 1; try { delete window[k]; } catch { /* ignore */ }
+    return seen ? 'page' : 'isolated';
+  })();
+  const reply = d => document.dispatchEvent(new CustomEvent('vltk-gm-res-v4', { detail: JSON.stringify(d) }));
+  document.addEventListener('vltk-gm-req-v4', e => {
+    let q; try { q = JSON.parse(e.detail); } catch { return; }
+    if (!q || !/^[a-f0-9]{16}$/.test(q.nonce) || !PATHS.includes(q.path) || !['GET', 'POST'].includes(q.method)) return;
+    if (!gm) return reply({ nonce: q.nonce, error: 'nogm' });
+    try {
+      gm({ method: q.method, url: API + q.path, timeout: 12000,
+        headers: q.method === 'POST' ? { 'Content-Type': 'application/json', Authorization: 'Bearer probe' } : {},
+        data: q.method === 'POST' ? '{}' : undefined,
+        onload: r => reply({ nonce: q.nonce, status: r.status, text: String(r.responseText || '').slice(0, 2000) }),
+        onerror: () => reply({ nonce: q.nonce, error: 'error' }),
+        ontimeout: () => reply({ nonce: q.nonce, error: 'timeout' }) });
+    } catch { reply({ nonce: q.nonce, error: 'error' }); }
+  });
+  const env = { gm: !!gm, wrapperWorld: pageVisible };
+  const s = document.createElement('script');
+  s.textContent = '(' + PAGE.toString() + ')(' + JSON.stringify(env) + ');';
+  (document.head || document.documentElement).append(s); s.remove();
 })();
