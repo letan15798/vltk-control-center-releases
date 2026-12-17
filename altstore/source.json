@@ -1,0 +1,47 @@
+{
+  "name": "VLTK Mobile",
+  "subtitle": "Nguồn cập nhật iPhone qua AltStore Classic",
+  "description": "Cài và cập nhật VLTK Mobile bằng AltStore Classic. Cần AltServer để ký/cập nhật; tài khoản Apple miễn phí cần refresh trước 7 ngày.",
+  "website": "https://volam-auto.top",
+  "iconURL": "https://github.com/letan15798/vltk-control-center-releases/releases/download/ios-0.3.0-build7/icon.png",
+  "tintColor": "#C99B45",
+  "apps": [
+    {
+      "name": "VLTK Mobile",
+      "bundleIdentifier": "vn.vltk.mobile.ios",
+      "developerName": "VLTK Control Center",
+      "subtitle": "Game và Auto trên iPhone",
+      "localizedDescription": "Tài khoản Mobile dùng chung Android/iPhone, cấu hình và hồ sơ game riêng. Bản thử 0.3.0 yêu cầu iOS 17+. Chưa xác minh đầy đủ gameplay trên iPhone. Cài bằng Apple ID của bạn qua AltStore; không cần Expo Go hoặc Metro khi chạy app.",
+      "iconURL": "https://github.com/letan15798/vltk-control-center-releases/releases/download/ios-0.3.0-build7/icon.png",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "0.3.0",
+          "buildVersion": "7",
+          "date": "2026-12-17",
+          "localizedDescription": "Bản thử iPhone đầu tiên. Thêm nguồn để nhận bản mới và bấm Update trong AltStore; cần AltServer để ký.",
+          "downloadURL": "https://github.com/letan15798/vltk-control-center-releases/releases/download/ios-0.3.0-build7/VltkMobile-0.3.0-build7-UNSIGNED.ipa",
+          "size": 12622485,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSFaceIDUsageDescription": "Allow VLTKMobile to access your Face ID biometric data."
+        }
+      }
+    }
+  ],
+  "news": [
+    {
+      "title": "VLTK Mobile 0.3.0 (7)",
+      "identifier": "ios-0.3.0-build7",
+      "caption": "Bản thử iPhone đầu tiên. Thêm nguồn để nhận bản mới và bấm Update trong AltStore; cần AltServer để ký.",
+      "date": "2026-12-17",
+      "notify": true,
+      "url": "https://github.com/letan15798/vltk-control-center-releases/releases/tag/ios-0.3.0-build7",
+      "appID": "vn.vltk.mobile.ios"
+    }
+  ]
+}
