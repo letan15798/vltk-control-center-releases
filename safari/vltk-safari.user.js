@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      0.4.0
-// @description  Chan doan + thu lenh + thu mang GM/nap Blob tu top. Chua chay Auto.
+// @version      1.0.0
+// @description  VLTK Auto tren Safari iPhone: dang nhap tai khoan Mobile, chay Auto trong game.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*
 // @match        https://*.vltkh5.zagoo.vn/*
@@ -11,359 +11,614 @@
 // @inject-into  content
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @grant        GM.deleteValue
 // @updateURL    https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.meta.js
 // @downloadURL  https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.user.js
 // ==/UserScript==
 
+/* Page-world part. Runs in the game frame (engine host) and in the top page (UI + Auto host logic).
+   It never sees the account token or the engine key: those stay in the content-world host below. */
 function PAGE(ENV) {
   'use strict';
-  const VERSION = '0.4.0';
-  const STABLE_USER = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.user.js';
-  const STABLE_META = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/vltk-safari.meta.js';
-  const HEALTH = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/health';
-  const okHost = h => h === 'vltkh5.zalogames.me' || h === 'vltkh5.zagoo.vn' ||
-    h.endsWith('.vltkh5.zagoo.vn') || h === 'vltk-h5.z-cdn.me';
+  const okHost = h => h === 'vltkh5.zalogames.me' || h === 'vltkh5.zagoo.vn' || h.endsWith('.vltkh5.zagoo.vn') || h === 'vltk-h5.z-cdn.me';
   const allowed = value => {
-    try {
-      const u = new URL(value);
-      return u.protocol === 'https:' && (!u.port || u.port === '443') && okHost(u.hostname);
-    } catch { return false; }
+    try { const u = new URL(value); return u.protocol === 'https:' && (!u.port || u.port === '443') && !u.username && !u.password && okHost(u.hostname); }
+    catch { return false; }
   };
-  if (!allowed(location.href) || window.__vltkSafariProbeV4) return;
-  window.__vltkSafariProbeV4 = true;
-  const isTop = window === window.top;
-  const hex = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => b.toString(16).padStart(2, '0')).join('');
-  const frameId = hex(8);
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const flags = w => {
-    try { return { action: !!w.Action, socket: !!w.net?.socket, connected: w.net?.socket?.connected === true }; }
-    catch { return { action: false, socket: false, connected: false }; }
-  };
-  // Inline <script> always runs in the page world: global visible => page world; only DOM attr => isolated; neither => inline blocked.
-  const detectWorld = () => {
-    const key = '__vltkSafariWorld' + frameId, attr = 'data-vltk-world-' + frameId;
-    try {
-      const s = document.createElement('script');
-      s.textContent = 'window["' + key + '"]=1;document.documentElement.setAttribute("' + attr + '","1");';
-      (document.head || document.documentElement).append(s); s.remove();
-    } catch { /* ignore */ }
-    const sawAttr = document.documentElement.getAttribute(attr) === '1';
-    document.documentElement.removeAttribute(attr);
-    const sawGlobal = window[key] === 1;
-    try { delete window[key]; } catch { /* ignore */ }
-    return sawGlobal ? 'page' : sawAttr ? 'isolated' : 'blocked';
-  };
-  const world = detectWorld();
-  const WORLDS = ['page', 'isolated', 'blocked'];
-  const snapshot = () => ({ type: 'vltk-safari-probe-v3', id: frameId, main: isTop, world, ...flags(window) });
+  if (!allowed(location.href)) return;
 
-  // ---- Test run inside the frame that owns the game runtime (user-triggered only). ----
-  const missionsFingerprint = () => {
-    try {
-      const items = window.LittleBoss?.getMissions?.()?.items;
-      if (!Array.isArray(items)) return null;
-      return { count: items.length, fp: JSON.stringify(items.slice(0, 40).map(i => [i?.id, i?.enterCount, i?.restTime?.time ?? null])) };
-    } catch { return null; }
+  /* ---------------- Game frame: receives the runtime once and runs it from a Blob ---------------- */
+  const hostLoad = (script, origin, target) => {
+    window.ReactNativeWebView = { postMessage: t => { if (typeof t === 'string' && t.length <= 1048576) target.postMessage({ type: 'vltk-runtime-v1', text: t }, origin); } };
+    const url = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
+    const s = document.createElement('script'); s.src = url;
+    s.onload = s.onerror = () => { URL.revokeObjectURL(url); s.remove(); };
+    (document.head || document.documentElement).append(s);
   };
-  const runTest = async () => {
-    const r = { eval: 'blocked', blob: 'blocked', fetch: 'blocked', game: 'unavailable', connectedAfter: false, missions: -1, changed: false };
-    try { r.eval = new Function('return 7')() === 7 ? 'ok' : 'blocked'; } catch { r.eval = 'blocked'; }
-    let cspFetch = false;
-    const onCsp = e => { if (String(e.blockedURI || '').startsWith('https://vltk-commercial.')) cspFetch = true; };
-    document.addEventListener('securitypolicyviolation', onCsp);
-    // Blob script: how a protected engine would be loaded after decryption.
-    try {
-      const key = '__vltkBlob' + hex(4);
-      const url = URL.createObjectURL(new Blob(['window["' + key + '"]=1;'], { type: 'text/javascript' }));
-      const s = document.createElement('script'); s.src = url;
-      const done = new Promise(res => { s.onload = () => res('load'); s.onerror = () => res('error'); setTimeout(() => res('timeout'), 2000); });
-      (document.head || document.documentElement).append(s);
-      const how = await done; s.remove(); URL.revokeObjectURL(url);
-      r.blob = window[key] === 1 ? 'ok' : how === 'timeout' ? 'timeout' : 'blocked';
-      try { delete window[key]; } catch { /* ignore */ }
-    } catch { r.blob = 'blocked'; }
-    // One no-cors GET to the existing /health route: proves the page may reach our backend (CSP connect-src). No data sent.
-    try { await fetch(HEALTH, { mode: 'no-cors', cache: 'no-store', credentials: 'omit' }); r.fetch = 'ok'; }
-    catch { await sleep(200); r.fetch = cspFetch ? 'csp' : 'blocked'; } // violation event fires after the rejection
-    document.removeEventListener('securitypolicyviolation', onCsp);
-    // Harmless read-type game request: refresh little-boss mission list (the desktop engine issues the same call periodically).
-    const lb = window.LittleBoss;
-    if (typeof lb?.requestServerMissions === 'function' && window.net?.socket?.connected === true) {
-      const before = missionsFingerprint();
-      const beforeObj = (() => { try { return lb.getMissions?.(); } catch { return null; } })();
-      try { lb.requestServerMissions(); r.game = 'sent'; } catch { r.game = 'error'; }
-      if (r.game === 'sent') {
-        await sleep(3000);
-        const after = missionsFingerprint();
-        const afterObj = (() => { try { return lb.getMissions?.(); } catch { return null; } })();
-        r.missions = after ? after.count : -1;
-        r.changed = !!after && (!before || after.fp !== before.fp || afterObj !== beforeObj);
+  if (ENV.role === 'frame') {
+    if (window.__vltkSafariFrameV1) return;
+    window.__vltkSafariFrameV1 = true;
+    let loaded = false;
+    const hello = () => { if (window.Action) window.parent.postMessage({ type: 'vltk-frame-hello-v1', nested: window.parent !== window.top, loaded }, '*'); };
+    const poll = setInterval(() => { if (window.Action) { hello(); clearInterval(poll); } }, 1000);
+    setTimeout(() => clearInterval(poll), 600000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) hello(); });
+    window.addEventListener('message', e => {
+      if (e.source !== window.parent || !allowed(e.origin)) return;
+      const d = e.data;
+      if (d?.type === 'vltk-hello-req-v1') hello();
+      if (d?.type === 'vltk-load-v1' && typeof d.script === 'string' && d.script.length < 8e6) {
+        if (loaded) { window.parent.postMessage({ type: 'vltk-loaded-v1', fresh: false }, e.origin); return; }
+        loaded = true; hostLoad(d.script, e.origin, window.parent);
+        window.parent.postMessage({ type: 'vltk-loaded-v1', fresh: true }, e.origin);
       }
-    } else if (lb && typeof lb.requestServerMissions === 'function') r.game = 'offline';
-    r.connectedAfter = window.net?.socket?.connected === true;
-    return r;
-  };
-  const RESULT_ENUMS = { eval: ['ok', 'blocked'], blob: ['ok', 'blocked', 'timeout'], fetch: ['ok', 'csp', 'blocked'], game: ['unavailable', 'offline', 'sent', 'error'] };
-  const validResult = r => r && Object.entries(RESULT_ENUMS).every(([k, v]) => v.includes(r[k])) &&
-    typeof r.connectedAfter === 'boolean' && typeof r.changed === 'boolean' && Number.isInteger(r.missions) && r.missions >= -1 && r.missions < 1000;
+    });
+    return;
+  }
 
-  // ---- Network via Userscripts content world (GM.xmlHttpRequest), bridged with string CustomEvents ----
-  const gmCall = (method, path) => new Promise(resolve => {
-    const nonce = hex(8);
+  /* ---------------- Top page ---------------- */
+  if (window.__vltkSafariTopV1) return;
+  window.__vltkSafariTopV1 = true;
+  const VERSION = ENV.version;
+  const STABLE_USER = ENV.stableBase + 'vltk-safari.user.js', STABLE_META = ENV.stableBase + 'vltk-safari.meta.js';
+  const SUPPORT = 'https://zalo.me/g/yv2l4ymwpwjwcd2fjavb';
+  const uuid = () => crypto.randomUUID ? crypto.randomUUID() : ([1e7] + -1e3 + -4e3 + -8e3 + -1e11).replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
+
+  // RPC to the content-world host (token, network, lease verification, engine decryption).
+  const host = (op, args = {}) => new Promise((resolve, reject) => {
+    const nonce = uuid();
     const onRes = e => {
       let d; try { d = JSON.parse(e.detail); } catch { return; }
       if (d?.nonce !== nonce) return;
-      document.removeEventListener('vltk-gm-res-v4', onRes); clearTimeout(t); resolve(d);
+      document.removeEventListener('vltk-host-res-v1', onRes); clearTimeout(t);
+      if (d.ok) resolve(d.result); else reject(Object.assign(Error(d.error || 'Không thực hiện được.'), { status: d.status, retrySeconds: d.retrySeconds }));
     };
-    const t = setTimeout(() => { document.removeEventListener('vltk-gm-res-v4', onRes); resolve({ nonce, error: 'timeout' }); }, 15000);
-    document.addEventListener('vltk-gm-res-v4', onRes);
-    document.dispatchEvent(new CustomEvent('vltk-gm-req-v4', { detail: JSON.stringify({ nonce, method, path }) }));
+    const t = setTimeout(() => { document.removeEventListener('vltk-host-res-v1', onRes); reject(Error('Kết nối quá thời gian. Thử lại bằng tay.')); }, 90000);
+    document.addEventListener('vltk-host-res-v1', onRes);
+    document.dispatchEvent(new CustomEvent('vltk-host-req-v1', { detail: JSON.stringify({ nonce, op, args }) }));
   });
-  const gmOk = d => d && d.status === 200 && typeof d.text === 'string' && d.text.includes('"service":"vltk-commercial"');
-  let gmState = null, closureState = null, gameFrame = null;
-  const runGm = async () => {
-    if (!ENV.gm) { gmState = { get: 'none', post: 'none' }; return; }
-    const [g, p] = await Promise.all([gmCall('GET', 'health'), gmCall('POST', 'health')]);
-    gmState = { get: gmOk(g) ? 'ok' : g?.error === 'timeout' ? 'timeout' : 'fail', post: gmOk(p) ? 'ok' : p?.error === 'timeout' ? 'timeout' : 'fail' };
+
+  // ---- policy (port of ios-expo/src/security.ts + profiles.ts) ----
+  let UI = null; // {account, panel, policy}
+  const accessMode = (lease, now = Date.now()) => {
+    if (Date.parse(lease.leaseUntil) <= now) throw Error('Phiên Mobile hết hạn.');
+    return lease.freeMode ? 'free' : lease.basicMode ? 'basic' : lease.expiresAt !== null && Date.parse(lease.expiresAt) <= now ? 'free' : 'vip';
   };
-  // Top -> game frame code delivery (the path a decrypted engine will take): exact targetOrigin, Blob, closure-private value.
-  const runClosure = () => new Promise(resolve => {
-    if (!gameFrame) { closureState = 'noframe'; return resolve(); }
-    const nonce = hex(8);
-    const code = '(()=>{const secret="' + nonce + '";window.__vltkClosureV4=()=>secret.length;})();';
-    const onMsg = e => {
-      if (e.source !== gameFrame.win || e.origin !== gameFrame.origin || e.data?.type !== 'vltk-closure-result-v4' || e.data.nonce !== nonce) return;
-      window.removeEventListener('message', onMsg); clearTimeout(t);
-      closureState = ['ok', 'blocked', 'leak'].includes(e.data.result) ? e.data.result : 'blocked'; resolve();
-    };
-    const t = setTimeout(() => { window.removeEventListener('message', onMsg); closureState = 'timeout'; resolve(); }, 8000);
-    window.addEventListener('message', onMsg);
-    gameFrame.win.postMessage({ type: 'vltk-closure-v4', nonce, code }, gameFrame.origin);
-  });
-  const runClosureInFrame = async (code, nonce) => {
+  const allows = (lease, policy, method, config) => {
+    const mode = accessMode(lease);
+    if (!policy.methods.includes(method) || method === 'sendPromotionChat') return false;
+    if (mode === 'free' && !policy.eventMethods.includes(method) || mode === 'basic' && !policy.basicMethods.includes(method)) return false;
+    if (method !== 'applyAutomationConfig') return true;
+    if (!config || !Array.isArray(config.tasks) || config.tasks.length > policy.keys.length) return false;
+    const keys = config.tasks.map(t => t?.key);
+    return new Set(keys).size === keys.length && keys.every(k => typeof k === 'string' && policy.keys.includes(k) && (mode !== 'free' || policy.eventKeys.includes(k)) && (mode !== 'basic' || policy.basicKeys.includes(k)));
+  };
+  const capacity = (lease, now = Date.now()) => {
+    accessMode(lease, now); let count = Math.max(2, Math.min(10000, Number(lease.profileSlotBaseCount) || 2));
+    for (const until of Array.isArray(lease.profileSlotUntil) ? lease.profileSlotUntil : []) if (Date.parse(until) > now) count++;
+    if (Date.parse(lease.profileSlotGraceUntil) > now) count = Math.max(count, Number(lease.profileSlotGraceCount) || 0);
+    return Math.min(10000, count);
+  };
+  const configKey = owner => 'vltk.safari.config:' + owner + ':default';
+  const loadConfig = owner => { const raw = localStorage.getItem(configKey(owner)); if (!raw) return {}; if (raw.length > 131072) throw Error('Cấu hình quá lớn. Dữ liệu được giữ nguyên.'); return JSON.parse(raw); };
+  const cleanConfig = source => {
+    const clean = Object.fromEntries(Object.entries(source).filter(([key]) => UI.policy.configKeys.includes(key)));
+    if (JSON.stringify(clean).length > 131072) throw Error('Cấu hình quá lớn.'); return clean;
+  };
+  const OPTIONS_KEY = 'vltk.safari.options';
+  const loadOptions = () => { try { const o = JSON.parse(localStorage.getItem(OPTIONS_KEY) || '{}'); return { eco: o.eco === true, measure: false, alerts: false }; } catch { return { eco: false, measure: false, alerts: false }; } };
+  let options = loadOptions();
+
+  // ---- state ----
+  let signedIn = false, accountCache = null, verifiedLease = null, epoch = 0, inFlight = false;
+  let run = null, gameFrame = null, frameId = '', session = '', revision = 0, latestEvent = null, panelReady = false, pendingConfig = null;
+  let refreshTimer, expiryTimer, statusText = 'VLTK Safari ' + VERSION, latestVersion = null;
+  const RESUME = 'vltk.safari.resume';
+
+  // ---- UI ----
+  const root = document.createElement('div'); root.id = 'vltk-safari-root';
+  root.innerHTML = '<button id="vltk-fab" aria-label="VLTK">VLTK</button>' +
+    '<section id="vltk-ov" hidden><header><div id="vltk-head"><b>VLTK Safari ' + VERSION + '</b><button id="vltk-close" aria-label="Đóng">✕</button></div>' +
+    '<div id="vltk-status"></div><nav><button data-tab="account">Tài khoản</button><button data-tab="auto">Auto</button><button data-tab="game">Game</button></nav></header>' +
+    '<main><div data-pane="account"></div><div data-pane="auto"><p class="vltk-card">Vào nhân vật, rồi bấm <b>Chạy Auto</b> ở tab Game (hoặc Vào game trong Tài khoản).</p></div>' +
+    '<div data-pane="game"><pre id="vltk-game-info"></pre><div class="vltk-row"><button id="vltk-run">Chạy Auto</button><button id="vltk-reconnect">Kết nối lại</button>' +
+    '<button id="vltk-stop">Dừng phiên</button><button id="vltk-reload">Tải lại game</button><button id="vltk-update">Cập nhật</button></div></div></main></section>';
+  const css = document.createElement('style');
+  css.textContent = '#vltk-safari-root{all:initial}#vltk-fab{position:fixed;right:4px;top:42%;z-index:2147483646;width:46px;height:46px;border-radius:23px;border:1px solid #d7b369;background:#101b2bcc;color:#f5d28c;font:700 11px system-ui;box-shadow:0 2px 8px #0008}' +
+    '#vltk-ov{position:fixed;inset:0;z-index:2147483647;background:#101b29;color:#e0e8ef;display:flex;flex-direction:column;font:13px system-ui}#vltk-ov[hidden]{display:none}' +
+    '#vltk-ov header{padding:calc(env(safe-area-inset-top,0px) + 8px) 10px 6px;background:#0c1520}#vltk-head{display:flex;justify-content:space-between;align-items:center;color:#f5d28c;font-size:16px}' +
+    '#vltk-status{color:#adc0d2;font-size:12px;margin:6px 0;min-height:16px}#vltk-ov nav{display:flex;gap:6px}#vltk-ov button{padding:10px 12px;background:#23354a;color:#fff;border:0;border-radius:9px;font:13px system-ui}' +
+    '#vltk-ov nav button.sel{background:#805526}#vltk-ov main{flex:1;position:relative}#vltk-ov main>div{position:absolute;inset:0;overflow:auto}#vltk-ov main>div[hidden]{display:none}' +
+    '#vltk-ov iframe{border:0;width:100%;height:100%;background:#101b29}.vltk-card{padding:18px;line-height:22px}.vltk-row{display:flex;flex-wrap:wrap;gap:8px;padding:12px}#vltk-game-info{white-space:pre-wrap;padding:12px;margin:0;font:13px system-ui;line-height:21px}';
+  root.prepend(css);
+  (document.body || document.documentElement).append(root);
+  const $ = sel => root.querySelector(sel);
+  let tab = 'game';
+  const setStatus = text => { statusText = text; $('#vltk-status').textContent = text; renderGame(); };
+  const showTab = next => {
+    tab = next;
+    root.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('sel', b.dataset.tab === next));
+    root.querySelectorAll('[data-pane]').forEach(p => { p.hidden = p.dataset.pane !== next; });
+    accountWin()?.setNativeVisible?.(next === 'account' && !$('#vltk-ov').hidden && !document.hidden);
+    if (next === 'account') void ensureAccount();
+    renderGame();
+  };
+  const open = next => { $('#vltk-ov').hidden = false; showTab(next || tab); };
+  $('#vltk-fab').onclick = () => open();
+  $('#vltk-close').onclick = () => { $('#vltk-ov').hidden = true; accountWin()?.setNativeVisible?.(false); };
+  root.querySelectorAll('[data-tab]').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
+  const action = async work => {
+    if (inFlight) return; inFlight = true;
+    try { await work(); } catch (e) { setStatus(e instanceof Error ? e.message : 'Không thực hiện được.'); } finally { inFlight = false; renderGame(); }
+  };
+  $('#vltk-run').onclick = () => action(openGame);
+  $('#vltk-stop').onclick = () => halt('Đã dừng phiên Auto; giữ cấu hình.');
+  $('#vltk-reload').onclick = () => { halt('Đang tải lại game…'); location.reload(); };
+  $('#vltk-update').onclick = () => latestVersion && newer(latestVersion, VERSION) ? window.open(STABLE_USER, '_blank') : void checkUpdate(true);
+  $('#vltk-reconnect').onclick = () => {
     try {
-      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-      const s = document.createElement('script'); s.src = url;
-      await new Promise(res => { s.onload = res; s.onerror = res; setTimeout(res, 3000); (document.head || document.documentElement).append(s); });
-      s.remove(); URL.revokeObjectURL(url);
-      const fn = window.__vltkClosureV4;
-      const ok = typeof fn === 'function' && fn() === 16;
-      const leak = typeof window.secret !== 'undefined';
-      try { delete window.__vltkClosureV4; } catch { /* ignore */ }
-      return ok ? (leak ? 'leak' : 'ok') : 'blocked';
-    } catch { return 'blocked'; }
+      const r = check(); if (!frameId) throw Error('Chờ engine kết nối.');
+      post({ channel: r.channel, kind: 'reconnect', target: frameId }); setStatus('Đang gửi yêu cầu kết nối lại…');
+    } catch (e) { setStatus(e instanceof Error ? e.message : 'Chưa kết nối lại được.'); }
+  };
+  const renderGame = () => {
+    const info = $('#vltk-game-info'); if (!info) return;
+    let mode = '—'; try { if (run) mode = accessMode(run.lease).toUpperCase(); } catch { /* expired */ }
+    info.textContent = 'Khung game: ' + (gameFrame ? 'đã thấy' + (gameFrame.nested ? ' (lồng — chưa hỗ trợ)' : '') : 'chưa thấy (vào nhân vật)') +
+      '\nTài khoản Mobile: ' + (signedIn ? 'đã đăng nhập' : 'chưa đăng nhập') +
+      '\nPhiên Auto: ' + (run ? mode + (frameId ? ' · engine đã phản hồi' : ' · chờ engine') : 'chưa chạy') +
+      (latestVersion && newer(latestVersion, VERSION) ? '\nCÓ BẢN MỚI v' + latestVersion + ' → bấm Cập nhật' : '') +
+      '\n\n' + statusText + '\n\nKhi Safari ở nền hoặc khóa màn hình, game và Auto tạm dừng. Mở lại Safari để chạy tiếp.';
+    $('#vltk-update').textContent = latestVersion && newer(latestVersion, VERSION) ? 'Cập nhật v' + latestVersion : 'Cập nhật';
   };
 
-  // ---- Update channel (top frame only; GitHub raw, never our backend; cached 6h, manual button forces) ----
-  const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number);
-    for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
-  let latest = null, updateState = null;
+  // ---- update channel (GitHub raw, never our backend) ----
+  const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   const checkUpdate = async force => {
     const KEY = 'vltkSafariUpdateV1';
-    try { const c = JSON.parse(localStorage.getItem(KEY) || 'null');
-      if (!force && c && /^\d+\.\d+\.\d+$/.test(c.v) && Date.now() - c.at < 6 * 3600e3) { latest = c.v; return; } } catch { /* ignore */ }
-    updateState = force ? 'checking' : null; render();
+    try { const c = JSON.parse(localStorage.getItem(KEY) || 'null'); if (!force && c && /^\d+\.\d+\.\d+$/.test(c.v) && Date.now() - c.at < 6 * 3600e3) { latestVersion = c.v; renderGame(); return; } } catch { /* ignore */ }
     try {
       const text = (await (await fetch(STABLE_META, { cache: 'no-store', credentials: 'omit' })).text()).slice(0, 4000);
-      const v = /@version\s+(\d+\.\d+\.\d+)/.exec(text)?.[1];
-      if (!v) throw Error('no version');
-      latest = v; updateState = force ? 'checked' : null;
-      try { localStorage.setItem(KEY, JSON.stringify({ v, at: Date.now() })); } catch { /* ignore */ }
-    } catch { updateState = force ? 'failed' : null; }
-    render();
+      const v = /@version\s+(\d+\.\d+\.\d+)/.exec(text)?.[1]; if (!v) throw Error();
+      latestVersion = v; try { localStorage.setItem(KEY, JSON.stringify({ v, at: Date.now() })); } catch { /* ignore */ }
+      if (force) setStatus(newer(v, VERSION) ? 'Có bản mới v' + v + '. Bấm Cập nhật để cài.' : 'Đang dùng bản mới nhất.');
+    } catch { if (force) setStatus('Không kiểm tra được bản mới.'); }
+    renderGame();
   };
-  const updateText = () => latest && newer(latest, VERSION) ? ['CÓ BẢN MỚI v' + latest + ' → bấm "Cập nhật"'] :
-    updateState === 'checking' ? ['Đang kiểm tra bản mới…'] : updateState === 'checked' ? ['Đang dùng bản mới nhất'] :
-    updateState === 'failed' ? ['Không kiểm tra được bản mới (mạng/CSP)'] : [];
 
-  // ---- Top frame HUD ----
-  let timer, remaining = 0, summary, testBtn, updBtn, testState = null, testNonce = null, lastTest = 0;
-  const records = new Map();
-  const accept = (data, host) => {
-    if (!data || data.type !== 'vltk-safari-probe-v3' || !/^[a-f0-9]{16}$/.test(data.id) || !WORLDS.includes(data.world) ||
-        !['main', 'action', 'socket', 'connected'].every(k => typeof data[k] === 'boolean')) return;
-    if (!records.has(data.id) && records.size >= 32) return;
-    records.set(data.id, { host, main: data.main, world: data.world, action: data.action, socket: data.socket, connected: data.connected, at: Date.now() });
-    render();
+  // ---- account / panel iframes (reuse the app's HTML; same-origin srcdoc) ----
+  const shim = kind => '<script>window.ReactNativeWebView={postMessage:function(v){parent.postMessage({__vltkUi:"' + kind + '",v:String(v)},"*")}};</script>';
+  const withShim = (html, kind, extra = '') => html.replace(/<head[^>]*>/i, m => m + shim(kind) + extra);
+  let accountFrame = null, panelFrame = null;
+  const accountWin = () => { try { return accountFrame?.contentWindow || null; } catch { return null; } };
+  const ensureUI = async () => {
+    if (UI) return UI;
+    setStatus('Đang tải gói Safari…');
+    UI = await host('assets');
+    setStatus('Sẵn sàng.');
+    return UI;
   };
-  const scanIframes = () => {
-    const out = [];
-    for (const el of Array.from(document.querySelectorAll('iframe')).slice(0, 12)) {
-      const src = el.getAttribute('src');
-      let host;
-      if (el.hasAttribute('srcdoc')) host = '(srcdoc)';
-      else if (!src || src === 'about:blank') host = '(about:blank)';
-      else {
-        try {
-          const u = new URL(src, location.href);
-          host = u.protocol === 'https:' || u.protocol === 'http:' ? u.hostname.slice(0, 64) : '(' + u.protocol.replace(':', '') + ')';
-        } catch { host = '(không đọc được)'; }
-      }
-      let same = false, direct = null;
-      try { if (el.contentWindow?.document) { same = true; direct = flags(el.contentWindow); } } catch { /* cross-origin */ }
-      const box = el.getBoundingClientRect();
-      out.push({ host, same, direct, visible: box.width * box.height > 100000 });
-    }
-    return out;
-  };
-  const yes = v => v ? 'ĐÃ THẤY' : 'chưa thấy';
-  const worldText = w => w === 'page' ? 'page' : w === 'isolated' ? 'isolated' : 'không rõ (inline bị chặn)';
-  const testText = () => {
-    if (!testState) return [];
-    if (testState === 'running') return ['Thử lệnh: đang chạy (~5s)…'];
-    if (testState === 'noframe') return ['Thử lệnh: không frame nào trả lời (chưa vào game?)'];
-    const r = testState, ok = v => v === 'ok' ? '✓' : v === 'csp' ? '✗ CSP' : v === 'timeout' ? '✗ hết giờ' : '✗';
-    const game = r.game === 'sent' ? 'đã gửi' + (r.changed ? ' · DỮ LIỆU ĐÃ CẬP NHẬT' : ' · dữ liệu không đổi (chưa kết luận)') +
-      ' · boss: ' + (r.missions >= 0 ? r.missions : '?') : r.game === 'offline' ? 'mất kết nối, không gửi' : r.game === 'error' ? 'LỖI khi gọi' : 'không có hàm';
-    return ['Thử lệnh:', ' eval ' + ok(r.eval) + ' · blob ' + ok(r.blob) + ' · gọi backend ' + ok(r.fetch),
-      ' Lệnh game: ' + game, ' Sau lệnh: ' + (r.connectedAfter ? 'vẫn kết nối ✓' : 'MẤT KẾT NỐI ✗')];
-  };
-  const render = () => {
-    if (!summary) return;
-    const active = [...records.values()].filter(r => Date.now() - r.at < 15000);
-    const iframes = scanIframes();
-    const children = active.filter(r => !r.main);
-    const any = k => active.some(r => r[k]) || iframes.some(f => f.direct?.[k]);
-    const lines = [
-      'v' + VERSION + ' · world top: ' + worldText(world),
-      'Frame phản hồi: ' + active.length + ' (iframe: ' + children.length + ')',
-      'Runtime: ' + yes(any('action')) + ' · Socket: ' + yes(any('socket')) + ' · Kết nối: ' + yes(any('connected')),
-      'Iframe trong trang: ' + iframes.length + (window.frames.length !== iframes.length ? ' (frames: ' + window.frames.length + ')' : '')
-    ];
-    iframes.forEach((f, i) => lines.push(' ' + (i + 1) + '. ' + f.host + (f.visible ? ' [lớn]' : '') + ' · ' +
-      (f.same ? 'cùng nguồn · runtime ' + (f.direct?.action ? '✓' : '✗') : 'khác nguồn')));
-    // Responses are keyed by the real origin of the replying frame (src may redirect to another subdomain).
-    const byHost = new Map();
-    children.forEach(r => byHost.set(r.host, (byHost.get(r.host) || false) || r.action));
-    byHost.forEach((rt, h) => lines.push(' ↳ script chạy ở ' + h + ' · runtime ' + (rt ? '✓' : '✗')));
-    const hints = new Set();
-    const crossNoScript = iframes.filter(f => !f.same).length > 0 && children.length === 0;
-    if (crossNoScript) iframes.filter(f => !f.same).forEach(f => hints.add(okHost(f.host) ?
-      'Iframe ' + f.host + ' chưa chạy script: Cài đặt > Safari > Tiện ích > Userscripts > Các trang web khác: Cho phép.' :
-      'Host ' + f.host + ' ngoài danh sách @match: gửi ảnh này cho dev.'));
-    children.filter(r => r.world !== 'page').forEach(r => hints.add('Iframe ' + r.host + ' world=' + r.world + ': cần xem lại cách tiêm.'));
-    if (world !== 'page') hints.add('Script top không ở page world.');
-    if (hints.size) lines.push('Gợi ý:', ...[...hints].slice(0, 4).map(h => '- ' + h));
-    const mark = v => v === 'ok' ? '✓' : v === 'none' ? '✗ không có GM' : v === 'timeout' ? '✗ hết giờ' : v === 'leak' ? '✗ lộ biến' : v === 'noframe' ? '? chưa thấy frame game' : '✗';
-    const extra = [];
-    if (gmState) extra.push(' Mạng GM: GET ' + mark(gmState.get) + ' · POST ' + mark(gmState.post) + (ENV.wrapperWorld ? ' · vùng ' + ENV.wrapperWorld : ''));
-    if (closureState) extra.push(' Nạp top→frame (Blob): ' + mark(closureState));
-    lines.push(...testText(), ...extra, ...updateText());
-    if (updBtn) updBtn.textContent = latest && newer(latest, VERSION) ? 'Cập nhật v' + latest : 'Cập nhật';
-    lines.push('Chỉ kiểm tra · chưa chạy Auto');
-    summary.textContent = lines.join('\n');
-  };
-  const send = () => {
-    const data = snapshot();
-    if (isTop) accept(data, location.hostname);
-    else window.top.postMessage(data, '*'); // Booleans + world label only; receiver derives host from event.origin.
-  };
-  const arm = () => {
-    clearInterval(timer); remaining = 30; send();
-    timer = setInterval(() => {
-      if (document.hidden || --remaining <= 0) { clearInterval(timer); render(); return; }
-      send(); if (isTop) render();
-    }, 2000);
-  };
-  const eachFrame = fn => {
-    const queue = [window]; let count = 0;
-    while (queue.length && count++ < 32) {
-      const f = queue.shift();
-      try {
-        for (let i = 0; i < Math.min(f.frames.length, 32); i++) { fn(f.frames[i]); queue.push(f.frames[i]); }
-      } catch { /* Cross-origin traversal remains restricted; no bypass. */ }
-    }
-  };
-  let testing = false;
-  window.addEventListener('message', async e => {
-    if (!allowed(e.origin)) return;
-    const d = e.data;
-    if (isTop && e.source !== window) {
-      if (d?.type === 'vltk-safari-probe-result-v3') {
-        if (d.nonce === testNonce && validResult(d.result)) { testState = d.result; testNonce = null; if (testBtn) testBtn.disabled = false; render(); }
-        return;
-      }
-      accept(d, new URL(e.origin).hostname);
-      if (d?.type === 'vltk-safari-probe-v3' && d.action === true && !d.main) gameFrame = { win: e.source, origin: e.origin };
-      return;
-    }
-    if (isTop || e.source !== window.top) return;
-    if (d?.type === 'vltk-safari-probe-sample-v3') arm();
-    if (d?.type === 'vltk-closure-v4' && /^[a-f0-9]{16}$/.test(d.nonce) && typeof d.code === 'string' && d.code.length < 4096 && window.Action)
-      window.top.postMessage({ type: 'vltk-closure-result-v4', nonce: d.nonce, result: await runClosureInFrame(d.code, d.nonce) }, e.origin);
-    // Only the frame that actually owns the runtime answers; one run at a time.
-    if (d?.type === 'vltk-safari-probe-test-v3' && /^[a-f0-9]{16}$/.test(d.nonce) && window.Action && !testing) {
-      testing = true;
-      try { window.top.postMessage({ type: 'vltk-safari-probe-result-v3', nonce: d.nonce, result: await runTest() }, '*'); }
-      finally { testing = false; }
-    }
-  });
-  const check = () => { records.clear(); arm(); eachFrame(f => f.postMessage({ type: 'vltk-safari-probe-sample-v3' }, '*')); render(); };
-  const test = async () => {
-    if (Date.now() - lastTest < 10000) return; // manual, rate-limited: at most one game request per 10s
-    lastTest = Date.now(); testState = 'running'; gmState = closureState = null; testBtn.disabled = true; render();
-    runGm().then(render); runClosure().then(render);
-    if (window.Action) { testState = await runTest(); testBtn.disabled = false; render(); return; }
-    testNonce = hex(8);
-    const nonce = testNonce;
-    eachFrame(f => f.postMessage({ type: 'vltk-safari-probe-test-v3', nonce }, '*'));
-    await sleep(9000);
-    if (testNonce === nonce) { testNonce = null; testState = 'noframe'; testBtn.disabled = false; render(); }
-  };
-  if (isTop) {
-    const box = document.createElement('section'); box.id = 'vltk-safari-probe-v3';
-    box.style.cssText = 'position:fixed;top:env(safe-area-inset-top,8px);right:6px;z-index:2147483647;background:#101b2b;color:#fff;border:1px solid #d7b369;border-radius:10px;padding:10px;font:13px system-ui;max-width:300px;max-height:70vh;overflow:auto;box-shadow:0 2px 12px #0008';
-    const title = document.createElement('strong'); title.textContent = 'VLTK Safari v' + VERSION;
-    summary = document.createElement('pre'); summary.style.cssText = 'white-space:pre-wrap;word-break:break-word;font:12px system-ui;margin:8px 0';
-    const mk = (t, fn) => { const b = document.createElement('button'); b.textContent = t; b.style.cssText = 'padding:8px;margin:0 6px 6px 0'; b.onclick = fn; return b; };
-    const button = mk('Kiểm tra lại', check);
-    testBtn = mk('Thử lệnh', test);
-    // Opening the stable .user.js makes Userscripts show its install/update prompt for the same script.
-    updBtn = mk('Cập nhật', () => latest && newer(latest, VERSION) ? window.open(STABLE_USER, '_blank') : checkUpdate(true));
-    const hide = mk('Thu gọn', () => { const small = summary.hidden = !summary.hidden; button.hidden = testBtn.hidden = updBtn.hidden = small; hide.textContent = small ? 'Mở' : 'Thu gọn'; });
-    box.append(title, summary, button, testBtn, updBtn, hide); (document.body || document.documentElement).append(box);
+  async function ensureAccount() {
+    if (accountFrame) return;
+    try {
+      await ensureUI();
+      accountFrame = document.createElement('iframe');
+      accountFrame.srcdoc = withShim(UI.account, 'account');
+      accountFrame.onload = () => accountWin()?.setNativeVisible?.(tab === 'account' && !$('#vltk-ov').hidden);
+      root.querySelector('[data-pane="account"]').append(accountFrame);
+    } catch (e) { setStatus(e instanceof Error ? e.message : 'Không tải được tài khoản.'); }
   }
-  arm();
-  if (isTop) { setTimeout(check, 1500); setTimeout(() => checkUpdate(false), 2500); }
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) clearInterval(timer);
-    else { records.clear(); arm(); }
+  const replyAccount = (id, result) => { try { accountWin()?.VltkAccount?.onmessage?.({ data: JSON.stringify({ id, result }) }); } catch { /* frame gone */ } };
+  const panelHTML = (lease, saved) => {
+    const config = Object.fromEntries(Object.entries(saved).filter(([key]) => UI.policy.configKeys.includes(key)));
+    config.__automationPaused = config.__androidUserPaused === true;
+    const init = 'window.__VLTK_MOBILE_MODE=' + JSON.stringify(accessMode(lease)) + ';localStorage.setItem("vltk-control-settings-v2:default",' + JSON.stringify(JSON.stringify(config)) + ');';
+    return withShim(UI.panel, 'panel', '<script>' + init.replace(/</g, '\\u003c') + '</script>');
+  };
+  const buildPanel = html => {
+    panelFrame?.remove(); panelReady = false;
+    panelFrame = document.createElement('iframe'); panelFrame.srcdoc = html;
+    panelFrame.onload = () => { panelReady = true; if (latestEvent) emit(latestEvent); };
+    const pane = root.querySelector('[data-pane="auto"]'); pane.querySelector('.vltk-card').hidden = true; pane.append(panelFrame);
+  };
+  const dropPanel = () => { panelFrame?.remove(); panelFrame = null; panelReady = false; const card = root.querySelector('[data-pane="auto"] .vltk-card'); if (card) card.hidden = false; };
+  const emit = message => { if (panelReady) try { panelFrame?.contentWindow?.__VLTK_NATIVE_EMIT?.({ ...message, profileId: 'default' }); } catch { /* ignore */ } };
+
+  // ---- game frame link ----
+  const post = message => { if (gameFrame) gameFrame.win.postMessage(message, gameFrame.origin); };
+  const topGame = () => !!window.Action;
+  const deliver = script => {
+    if (gameFrame?.win === window) { if (gameFrame.loaded) return false; gameFrame.loaded = true; hostLoad(script, location.origin, window); return true; }
+    post({ type: 'vltk-load-v1', script }); return true;
+  };
+  // When the game runs in the top document itself (no game iframe), use it after a grace period.
+  setInterval(() => { if (!gameFrame && topGame()) { gameFrame = { win: window, origin: location.origin, nested: false, loaded: false }; renderGame(); maybeResume(); } }, 3000);
+
+  function halt(reason) {
+    if (run && frameId) try { post({ channel: run.channel, kind: 'command', target: frameId, command: { id: 'safari-stop', method: 'stopAll', data: {} } }); } catch { /* ignore */ }
+    clearTimeout(refreshTimer); clearTimeout(expiryTimer);
+    epoch++; run = null; frameId = ''; session = ''; latestEvent = null; pendingConfig = null; dropPanel();
+    setStatus(reason);
+  }
+  function check() {
+    const r = run; if (!r) throw Error('Bấm Chạy Auto để xác thực Mobile trước.');
+    if (Math.abs((Date.now() - r.clock) - (performance.now() - r.monotonic)) > 60000) { halt('Giờ thiết bị thay đổi. Auto đã dừng. Bấm Chạy Auto lại.'); throw Error('Giờ thiết bị thay đổi.'); }
+    accessMode(r.lease); return r;
+  }
+  function send(method, data = {}) {
+    const r = check(); if (!frameId) throw Error('Chưa có phản hồi engine. Vào nhân vật và chờ kết nối.');
+    if (!allows(r.lease, UI.policy, method, data.config)) throw Error('Tác vụ không thuộc quyền Mobile hiện tại.');
+    if (method === 'applyAutomationConfig') {
+      if (!session) throw Error('Chưa có snapshot engine xác nhận phiên.');
+      const c = data.config; const desired = Number(c.revision || 0);
+      if (!Number.isSafeInteger(desired) || desired < 0) throw Error('Revision không hợp lệ.');
+      revision = Math.max(revision + 1, desired);
+      data = { ...data, config: { ...c, session, revision } };
+      const pending = { session, revision, at: Date.now() }; pendingConfig = pending;
+      setStatus('Đã gửi cấu hình • Chờ engine xác nhận.');
+      const owner = r.channel;
+      setTimeout(() => { if (run?.channel === owner && pendingConfig === pending) setStatus('Chưa có xác nhận cấu hình từ engine. Kiểm tra trạng thái game; không tự gửi lặp.'); }, 8000);
+    }
+    const id = 'safari-' + uuid();
+    post({ channel: r.channel, kind: 'command', target: frameId, command: { id, method, data } });
+    return id;
+  }
+  function armLease() {
+    const r = run; if (!r) return; const owner = r.channel;
+    clearTimeout(expiryTimer); clearTimeout(refreshTimer);
+    expiryTimer = setTimeout(() => { if (run?.channel === owner) halt('Phiên Mobile hết hạn; Auto đã dừng. Bấm Chạy Auto để xác thực lại.'); }, Math.max(0, Date.parse(r.lease.leaseUntil) - Date.now()));
+    refreshTimer = setTimeout(() => void renew(owner), Math.max(1000, Math.min(300000, Date.parse(r.lease.leaseUntil) - Date.now() - 60000)));
+  }
+  async function renew(owner) {
+    const r = run; if (!r || r.channel !== owner) return; const ticket = epoch;
+    try {
+      const { lease } = await host('authorize', { subject: r.lease.licenseKey });
+      if (ticket !== epoch || run?.channel !== owner) return;
+      if (Date.parse(lease.issuedAt) < Date.parse(run.lease.issuedAt)) { armLease(); return; }
+      if (accessMode(lease) !== accessMode(r.lease)) { halt('Quyền Mobile đã đổi. Bấm Chạy Auto để áp dụng quyền mới.'); return; }
+      verifiedLease = lease; run = { ...run, lease, clock: Date.now(), monotonic: performance.now() };
+      post({ channel: owner, kind: 'renew', until: Date.parse(lease.leaseUntil) }); armLease(); renderGame();
+    } catch { if (ticket === epoch && run?.channel === owner) halt('Không gia hạn được phiên Mobile. Auto đã dừng; kiểm tra mạng rồi bấm Chạy Auto.'); }
+  }
+  async function openGame() {
+    if (run) { open('auto'); return; }
+    if (!signedIn) { open('account'); throw Error('Đăng nhập tài khoản Mobile trước khi chạy Auto.'); }
+    if (!gameFrame) throw Error('Chưa thấy khung game. Vào nhân vật rồi bấm lại.');
+    if (gameFrame.nested) throw Error('Khung game nằm lồng nhiều lớp; bản Safari này chưa hỗ trợ.');
+    if (gameFrame.loaded) { sessionStorage.setItem(RESUME, '1'); setStatus('Đang tải lại game để mở phiên mới…'); location.reload(); return; }
+    await ensureUI();
+    const ticket = epoch; setStatus('Đang xác thực quyền Mobile…');
+    const snap = await accountSnapshot(true);
+    const owner = 'ANDROID:' + snap.account.user.id;
+    const { lease } = await host('authorize', { subject: owner });
+    if (ticket !== epoch) return;
+    const channel = uuid();
+    setStatus('Đang giải mã engine…');
+    const { script } = await host('engine', { channel, observeMs: options.eco ? 8000 : 3000 });
+    if (ticket !== epoch) return;
+    const saved = loadConfig(owner);
+    verifiedLease = lease;
+    run = { channel, lease, owner, clock: Date.now(), monotonic: performance.now() };
+    frameId = ''; session = ''; revision = 0; latestEvent = null;
+    if (!deliver(script)) { run = null; throw Error('Game đã có phiên cũ. Bấm Tải lại game.'); }
+    buildPanel(panelHTML(lease, saved)); armLease();
+    setStatus('Đã xác thực Mobile ' + accessMode(lease).toUpperCase() + ' • Chờ engine phản hồi.');
+    open('auto');
+  }
+  function maybeResume() {
+    if (sessionStorage.getItem(RESUME) !== '1' || !gameFrame || !signedIn || run) return;
+    sessionStorage.removeItem(RESUME); void action(openGame);
+  }
+  function fromGame(raw) {
+    if (raw.length > 1048576) return;
+    try {
+      const r = check(), m = JSON.parse(raw);
+      if (m.channel !== r.channel || typeof m.frame !== 'string' || m.frame.length > 32) return;
+      if (m.type === 'lease-expired') { halt('Phiên engine hết hạn. Bấm Chạy Auto để xác thực lại.'); return; }
+      if (m.type === 'engine-error') { halt('Engine chưa khởi động được trên Safari. Auto đã dừng; liên hệ Hỗ Trợ/Báo Lỗi.'); return; }
+      if (m.type === 'engine-ready') {
+        if (frameId && frameId !== m.frame) return; frameId = m.frame; setStatus('Engine đã phản hồi • Chờ snapshot xác nhận phiên.'); send('requestAutomationSnapshot');
+      } else if (m.type === 'game-event' && m.message && typeof m.message === 'object') {
+        const event = m.message;
+        if (event.type === 'AUTOMATION_SNAPSHOT') {
+          if (typeof event.session !== 'string' || !event.session || event.session.length > 256 || !Number.isSafeInteger(event.revision) || event.revision < 0) return;
+          if (frameId && frameId !== m.frame) return; frameId = m.frame;
+          if (session !== event.session) { session = event.session; revision = event.revision; } else revision = Math.max(revision, event.revision);
+          const pending = pendingConfig, acknowledged = !!pending && event.session === pending.session && event.revision >= pending.revision;
+          if (acknowledged) pendingConfig = null;
+          latestEvent = event;
+          if (!pendingConfig) setStatus(event.paused ? 'Engine xác nhận Auto đang tạm dừng.' : acknowledged ? 'Engine đã nhận cấu hình • Kết quả từng tác vụ ở tab Auto.' : 'Engine đã phản hồi snapshot • Chọn tác vụ ở tab Auto.');
+        }
+        if (frameId === m.frame) emit(event);
+      } else if (m.type === 'mobile-reconnect-result' && m.frame === frameId) setStatus(m.result === 'sent' ? 'Đã gửi yêu cầu kết nối lại; chờ phản hồi game.' : m.result === 'connecting' ? 'Game đang kết nối.' : 'Chưa gửi được yêu cầu kết nối lại.');
+      else if (m.type === 'command' && m.frame === frameId && ['rejected', 'failed'].includes(m.state)) setStatus('Engine từ chối lệnh. Xem trạng thái ở tab Auto.');
+    } catch { if (run && Date.parse(run.lease.leaseUntil) <= Date.now()) halt('Phiên Mobile hết hạn. Auto đã dừng.'); }
+  }
+  function fromPanel(raw) {
+    if (raw.length > 524288) return;
+    try {
+      const r = check(), m = JSON.parse(raw);
+      if (m.type === 'mobile-settings' && m.config && typeof m.config === 'object' && !Array.isArray(m.config)) {
+        const value = JSON.stringify(cleanConfig(m.config)); if (value.length > 131072) throw Error('Cấu hình quá lớn.');
+        localStorage.setItem(configKey(r.owner), value);
+      } else if (m.type === 'tool-command' && m.message) {
+        const { method, ...data } = m.message; if (typeof method !== 'string') return;
+        if (method === 'stopAll') send('applyAutomationConfig', { config: { tasks: [], paused: false } }); else send(method, data);
+      } else if (m.type === 'apply-all-automation') send('applyAutomationConfig', { config: m.config });
+      else if (m.type === 'tool-connection-probe') { if (latestEvent) emit(latestEvent); send('requestAutomationSnapshot'); }
+    } catch (e) { const error = e instanceof Error ? e.message : 'Không gửi được lệnh Auto.'; setStatus(error); emit({ type: 'FEATURE_ERROR', error }); }
+  }
+
+  // ---- account actions (port of App.tsx accountAction) ----
+  async function accountSnapshot(force = false) {
+    if (!signedIn) return { signedIn: false, multiProfile: false, update: { currentVersion: VERSION, status: 'Safari Userscripts' } };
+    if (force || !accountCache || Date.now() - accountCache.at > 30000) {
+      const { info, catalog } = await host('me');
+      accountCache = { info, catalog, at: Date.now() };
+    }
+    const owner = 'ANDROID:' + accountCache.info.user.id, config = loadConfig(owner);
+    const schedules = { default: (UI?.policy.features || []).filter(f => config[f.key] === true).map(f => ({ title: f.title, fixed: !f.scheduled, mode: config[f.key + 'DailyScheduleMode'], time: config[f.key + 'DailyStart'], paused: config.__automationPaused === true })) };
+    let runtime; const lease = verifiedLease;
+    if (lease?.licenseKey === owner) try { runtime = { mode: accessMode(lease).toUpperCase(), expiresAt: lease.expiresAt, capacity: capacity(lease), adFree: lease.adFree }; } catch { /* expired */ }
+    return { signedIn: true, multiProfile: false, account: accountCache.info, catalog: accountCache.catalog,
+      profiles: [{ id: 'default', name: 'Safari', storeId: '00000000-0000-4000-8000-000000000001' }], activeProfile: 'default', schedules, runtime, options, resources: {},
+      update: { currentVersion: VERSION, status: 'Safari: menu VLTK > Game > Cập nhật', available: !!latestVersion && newer(latestVersion, VERSION) } };
+  }
+  async function accountAction(name, data) {
+    if (name === 'snapshot') return accountSnapshot(data.force === true);
+    if (name === 'login' || name === 'register') {
+      const result = await host('login', { action: name, data });
+      halt('Đã đăng nhập Mobile. Vào nhân vật rồi bấm Chạy Auto.'); accountCache = null; verifiedLease = null; signedIn = true; renderGame(); maybeResume();
+      return result;
+    }
+    if (name === 'reset') return host('reset', { data });
+    if (name === 'copy') { if (typeof data.text !== 'string' || data.text.length > 256) throw Error('Nội dung sao chép không hợp lệ.'); await navigator.clipboard.writeText(data.text); return { ok: true }; }
+    if (name === 'support') { window.open(SUPPORT, '_blank'); return { ok: true }; }
+    if (name === 'update') { if (latestVersion && newer(latestVersion, VERSION)) window.open(STABLE_USER, '_blank'); else { await checkUpdate(true); accountWin()?.showAccountNotice?.(statusText); } return { ok: true }; }
+    if (name === 'options') {
+      if (typeof data.eco === 'boolean') options = { ...options, eco: data.eco };
+      localStorage.setItem(OPTIONS_KEY, JSON.stringify({ eco: options.eco }));
+      return { ok: true, options };
+    }
+    if (!signedIn) throw Error('Đăng nhập Mobile trước.');
+    if (name === 'logout') {
+      halt('Đã đăng xuất Mobile; giữ cấu hình và phiên game.'); accountCache = null; verifiedLease = null;
+      await host('logout'); signedIn = false; renderGame(); return { ok: true };
+    }
+    if (name === 'password') {
+      const result = await host('password', { data });
+      halt('Đã đổi mật khẩu. Hãy đăng nhập lại Mobile.'); signedIn = false; accountCache = null; verifiedLease = null;
+      setTimeout(() => accountWin()?.resetMobileAccount?.(), 100); return result;
+    }
+    if (name === 'recovery') return host('recovery', { data });
+    if (name === 'orders') return host('orders');
+    if (name === 'checkout') return host('checkout', { data });
+    if (name === 'refresh') { if (run) await renew(run.channel); return accountSnapshot(true); }
+    if (name === 'play') { await openGame(); return { ok: true }; }
+    if (name === 'profiles') {
+      if (data.op === 'select' && data.id === 'default') return { ok: true, profiles: (await accountSnapshot()).profiles, activeProfile: 'default' };
+      throw Error('Safari dùng một phiên game: chỉ một acc. Dùng app Android/iPhone để chạy nhiều acc.');
+    }
+    throw Error('Thao tác Mobile không được hỗ trợ trên Safari.');
+  }
+  async function fromAccount(raw) {
+    if (raw.length > 16384) return;
+    let id = '';
+    try {
+      const message = JSON.parse(raw); id = message.id;
+      if (typeof id !== 'string' || id.length > 32 || typeof message.action !== 'string') return;
+      const result = await accountAction(message.action, message.data || {});
+      replyAccount(id, result);
+      if (message.action === 'logout') setTimeout(() => accountWin()?.resetMobileAccount?.(), 0);
+    } catch (e) {
+      replyAccount(id, { error: e instanceof Error ? e.message : 'Không thực hiện được thao tác Mobile.', ...(e && e.status ? { status: e.status, retrySeconds: e.retrySeconds || 30 } : {}) });
+    }
+  }
+
+  // ---- messages ----
+  window.addEventListener('message', e => {
+    const d = e.data;
+    if (d && d.__vltkUi === 'account' && accountFrame && e.source === accountFrame.contentWindow && typeof d.v === 'string') { void fromAccount(d.v); return; }
+    if (d && d.__vltkUi === 'panel' && panelFrame && e.source === panelFrame.contentWindow && typeof d.v === 'string') { fromPanel(d.v); return; }
+    if (!allowed(e.origin)) return;
+    if (d?.type === 'vltk-frame-hello-v1' && e.source !== window) {
+      const same = gameFrame && gameFrame.win === e.source;
+      gameFrame = { win: e.source, origin: e.origin, nested: d.nested === true, loaded: d.loaded === true || (same && gameFrame.loaded) };
+      renderGame(); maybeResume(); return;
+    }
+    if (!gameFrame || e.source !== gameFrame.win) return;
+    if (d?.type === 'vltk-loaded-v1') { gameFrame.loaded = true; if (d.fresh === false && run && !frameId) halt('Game đã chạy phiên cũ. Bấm Tải lại game rồi Chạy Auto.'); return; }
+    if (d?.type === 'vltk-runtime-v1' && typeof d.text === 'string') fromGame(d.text);
   });
-  window.addEventListener('pagehide', () => clearInterval(timer), { once: true });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { accountWin()?.setNativeVisible?.(false); return; }
+    accountWin()?.setNativeVisible?.(tab === 'account' && !$('#vltk-ov').hidden);
+    if (run) { if (Date.parse(run.lease.leaseUntil) <= Date.now()) halt('Phiên hết hạn khi Safari ở nền. Bấm Chạy Auto để tiếp tục.'); else void renew(run.channel); }
+  });
+
+  // ---- start ----
+  showTab('game'); $('#vltk-ov').hidden = true;
+  host('init').then(r => {
+    signedIn = r.signedIn === true;
+    if (!r.gm) setStatus('Userscripts chưa cho kết nối mạng. Cài lại script và cho phép quyền.');
+    renderGame(); maybeResume();
+  }).catch(e => setStatus(e instanceof Error ? e.message : 'Không khởi động được.'));
+  setTimeout(() => void checkUpdate(false), 2500);
 }
 
+/* Content-world host: owns the account token, device id, network (GM.xmlHttpRequest),
+   lease signature verification and engine decryption. The page world only gets results. */
 (() => {
   'use strict';
-  // Content-world wrapper: owns GM.xmlHttpRequest, injects the page-world probe, relays only allowlisted requests.
-  if (window.__vltkSafariWrapV4) return;
-  window.__vltkSafariWrapV4 = true;
-  const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/';
-  const PATHS = ['health'];
-  let gm = null;
-  try { if (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function') gm = o => GM.xmlHttpRequest(o); } catch { /* ignore */ }
-  try { if (!gm && typeof GM_xmlhttpRequest === 'function') gm = o => GM_xmlhttpRequest(o); } catch { /* ignore */ }
-  const pageVisible = (() => {
-    const k = '__vltkWrapWorld' + Math.random().toString(36).slice(2);
-    try { const s = document.createElement('script'); s.textContent = 'window["' + k + '"]=1;'; (document.head || document.documentElement).append(s); s.remove(); } catch { return 'blocked'; }
-    const seen = window[k] === 1; try { delete window[k]; } catch { /* ignore */ }
-    return seen ? 'page' : 'isolated';
-  })();
-  const reply = d => document.dispatchEvent(new CustomEvent('vltk-gm-res-v4', { detail: JSON.stringify(d) }));
-  document.addEventListener('vltk-gm-req-v4', e => {
-    let q; try { q = JSON.parse(e.detail); } catch { return; }
-    if (!q || !/^[a-f0-9]{16}$/.test(q.nonce) || !PATHS.includes(q.path) || !['GET', 'POST'].includes(q.method)) return;
-    if (!gm) return reply({ nonce: q.nonce, error: 'nogm' });
+  if (window.__vltkSafariHostV1) return;
+  window.__vltkSafariHostV1 = true;
+  const VERSION = '1.0.0';
+  const STABLE_BASE = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/';
+  const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/api/mobile';
+  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-a75c592aa9b0a934.json';
+  const ASSETS_SHA256 = 'a75c592aa9b0a9346d726058e6ced784a642694c55547d553d3a9631fc2196c6';
+  const PUBLIC_JWK = {"x":"GTNFNwei2ynBEuupdXC3zs60Z0G1Rdz7H7ZGJHubm0k","y":"4xKefgAUxGIJBprJx7xXhr7Djp_5eHSmVGYia0Pb8F0"};
+  const okHost = h => h === 'vltkh5.zalogames.me' || h === 'vltkh5.zagoo.vn' || h.endsWith('.vltkh5.zagoo.vn') || h === 'vltk-h5.z-cdn.me';
+  if (location.protocol !== 'https:' || !okHost(location.hostname)) return;
+  const inject = env => {
+    const s = document.createElement('script');
+    s.textContent = '(' + PAGE.toString() + ')(' + JSON.stringify(env) + ');';
+    (document.head || document.documentElement).append(s); s.remove();
+  };
+  if (window !== window.top) { inject({ role: 'frame' }); return; }
+
+  let gmx = null;
+  try { if (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function') gmx = o => GM.xmlHttpRequest(o); } catch { /* ignore */ }
+  try { if (!gmx && typeof GM_xmlhttpRequest === 'function') gmx = o => GM_xmlhttpRequest(o); } catch { /* ignore */ }
+  const hasGMStore = (() => { try { return typeof GM !== 'undefined' && typeof GM.getValue === 'function' && typeof GM.setValue === 'function'; } catch { return false; } })();
+  const LS = 'vltk.safari.host.';
+  const store = {
+    async get(k) { if (hasGMStore) try { return await GM.getValue(k, null); } catch { /* fall back */ } try { return localStorage.getItem(LS + k); } catch { return null; } },
+    async set(k, v) { if (hasGMStore) try { await GM.setValue(k, v); return; } catch { /* fall back */ } localStorage.setItem(LS + k, v); },
+    async del(k) { if (hasGMStore) try { await (GM.deleteValue ? GM.deleteValue(k) : GM.setValue(k, null)); } catch { /* ignore */ } try { localStorage.removeItem(LS + k); } catch { /* ignore */ } }
+  };
+  class ApiError extends Error { constructor(m, status, retry) { super(m); this.status = status; this.retrySeconds = retry; } }
+  const request = (method, url, { body, token, timeout = 20000 } = {}) => new Promise((resolve, reject) => {
+    if (!gmx) { reject(Error('Userscripts chưa cho kết nối mạng (GM.xmlHttpRequest).')); return; }
     try {
-      gm({ method: q.method, url: API + q.path, timeout: 12000,
-        headers: q.method === 'POST' ? { 'Content-Type': 'application/json', Authorization: 'Bearer probe' } : {},
-        data: q.method === 'POST' ? '{}' : undefined,
-        onload: r => reply({ nonce: q.nonce, status: r.status, text: String(r.responseText || '').slice(0, 2000) }),
-        onerror: () => reply({ nonce: q.nonce, error: 'error' }),
-        ontimeout: () => reply({ nonce: q.nonce, error: 'timeout' }) });
-    } catch { reply({ nonce: q.nonce, error: 'error' }); }
+      gmx({ method, url, timeout,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+        data: body === undefined ? undefined : JSON.stringify(body),
+        onload: r => resolve({ status: r.status, text: String(r.responseText || ''), headers: String(r.responseHeaders || '') }),
+        onerror: () => reject(Error('Không kết nối được máy chủ. Kiểm tra mạng.')),
+        ontimeout: () => reject(Error('Kết nối quá thời gian. Thử lại bằng tay.')) });
+    } catch { reject(Error('Không kết nối được máy chủ.')); }
   });
-  const env = { gm: !!gm, wrapperWorld: pageVisible };
-  const s = document.createElement('script');
-  s.textContent = '(' + PAGE.toString() + ')(' + JSON.stringify(env) + ');';
-  (document.head || document.documentElement).append(s); s.remove();
+  const PATHS = /^\/api\/v1\/(account\/(register|login|reset-password|change-password|recovery-code|me|logout)|store\/(config|direct-checkouts)|device\/(connect|heartbeat))$/;
+  const api = async (path, body, token) => {
+    if (!PATHS.test(path)) throw Error('API không được phép.');
+    const r = await request(body === undefined ? 'GET' : 'POST', API + path, { body, token });
+    if (r.text.length > 131072) throw Error('Phản hồi Mobile quá lớn.');
+    let j; try { j = JSON.parse(r.text); } catch { throw new ApiError('Phản hồi máy chủ không hợp lệ.', r.status, 30); }
+    if (r.status < 200 || r.status >= 300) {
+      const m = /retry-after:\s*(\d+)/i.exec(r.headers);
+      throw new ApiError(typeof j?.message === 'string' ? j.message : 'Không kết nối được tài khoản Mobile.', r.status, Math.max(1, Math.min(3600, Number(m?.[1]) || 30)));
+    }
+    return j;
+  };
+  // ---- crypto (WebCrypto port of ios-expo/src/security.ts) ----
+  const b64 = value => { let s = String(value).replace(/-/g, '+').replace(/_/g, '/'); s += '='.repeat((4 - s.length % 4) % 4); const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; };
+  const hex = buf => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+  const sha256 = async bytes => hex(await crypto.subtle.digest('SHA-256', bytes));
+  let pub = null;
+  const publicKey = () => pub || (pub = crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: PUBLIC_JWK.x, y: PUBLIC_JWK.y, ext: true }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']));
+  const accessMode = (lease, now = Date.now()) => {
+    if (Date.parse(lease.leaseUntil) <= now) throw Error('Phiên Mobile hết hạn.');
+    return lease.freeMode ? 'free' : lease.basicMode ? 'basic' : lease.expiresAt !== null && Date.parse(lease.expiresAt) <= now ? 'free' : 'vip';
+  };
+  const verifyLease = async (token, subject, device, now = Date.now()) => {
+    if (typeof token !== 'string' || token.length > 32768) throw Error('Phiên Mobile quá lớn.');
+    const parts = token.split('.'); if (parts.length !== 2) throw Error('Phiên Mobile không hợp lệ.');
+    const raw = b64(parts[0]), sig = b64(parts[1]);
+    if (sig.length !== 64) throw Error('Chữ ký Mobile không hợp lệ.');
+    if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await publicKey(), sig, raw)) throw Error('Không xác minh được chữ ký Mobile.');
+    const p = JSON.parse(new TextDecoder().decode(raw));
+    if (p.v !== 1 || p.productPlatform !== 'mobile' || p.engineId !== 'mobile-v1' || !/^ANDROID:\d+$/.test(subject) || p.licenseKey !== subject || p.machineId !== device) throw Error('Phiên không thuộc tài khoản hoặc thiết bị Mobile này.');
+    if (!Number.isFinite(Date.parse(p.issuedAt)) || !Number.isFinite(Date.parse(p.leaseUntil)) || Date.parse(p.issuedAt) > now + 60000 || Date.parse(p.leaseUntil) <= now || Date.parse(p.leaseUntil) - Date.parse(p.issuedAt) > 600001) throw Error('Phiên Mobile hết hạn. Kết nối lại.');
+    if (typeof p.freeMode !== 'boolean' || typeof p.basicMode !== 'boolean' || !Object.prototype.hasOwnProperty.call(p, 'expiresAt') || p.freeMode && p.basicMode) throw Error('Phiên thiếu thông tin quyền.');
+    if (p.expiresAt !== null && (!Number.isFinite(Date.parse(p.expiresAt)) || !p.freeMode && Date.parse(p.expiresAt) <= now)) throw Error('Quyền Mobile đã hết hạn.');
+    if (typeof p.assetKey !== 'string' || b64(p.assetKey).length !== 32) throw Error('Khóa engine Mobile không hợp lệ.');
+    return Object.freeze(p);
+  };
+  let A = null;
+  const assets = async () => {
+    if (A) return A;
+    const r = await request('GET', ASSETS_URL, { timeout: 90000 });
+    if (r.status !== 200) throw Error('Không tải được gói Safari (' + r.status + ').');
+    if (await sha256(new TextEncoder().encode(r.text)) !== ASSETS_SHA256) throw Error('Gói Safari không khớp bản đã kiểm. Bấm Cập nhật script.');
+    const j = JSON.parse(r.text);
+    if (j.publicJwk?.x !== PUBLIC_JWK.x || j.publicJwk?.y !== PUBLIC_JWK.y) throw Error('Khóa xác minh không khớp.');
+    A = j; return A;
+  };
+  const decryptEngine = async lease => {
+    accessMode(lease);
+    const a = await assets(), bytes = b64(a.engine), key = b64(lease.assetKey);
+    if (bytes.length < 37 || await sha256(bytes) !== a.cipherSha256 || new TextDecoder().decode(bytes.subarray(0, 8)) !== 'VLTAJS1\0') throw Error('Gói engine Mobile không khớp bản đã kiểm.');
+    const sealed = new Uint8Array(bytes.length - 20); sealed.set(bytes.subarray(36)); sealed.set(bytes.subarray(20, 36), bytes.length - 36);
+    let plain;
+    try {
+      const k = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['decrypt']);
+      plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(8, 20), additionalData: bytes.subarray(0, 8), tagLength: 128 }, k, sealed));
+    } catch { throw Error('Không giải mã được engine Mobile.'); } finally { key.fill(0); }
+    try {
+      if (await sha256(plain) !== a.plaintextSha256) throw Error('Engine Mobile sai nguồn.');
+      return new TextDecoder().decode(plain);
+    } finally { plain.fill(0); }
+  };
+  // ---- host state ----
+  let owner = null, lease = null;
+  const need = async () => { const t = await store.get('token'); if (!t) throw Error('Đăng nhập Mobile trước.'); return t; };
+  const deviceId = async () => {
+    const saved = await store.get('device'); if (typeof saved === 'string' && /^[A-F0-9]{64}$/.test(saved)) return saved;
+    const next = hex(crypto.getRandomValues(new Uint8Array(32))).toUpperCase(); await store.set('device', next); return next;
+  };
+  const sessionKey = o => 'session.' + o.replace(/[^A-Za-z0-9_-]/g, '_');
+  const publicLease = l => { const { assetKey, ...rest } = l; return rest; };
+  const ops = {
+    async init() { return { signedIn: !!(await store.get('token')), gm: !!gmx, version: VERSION }; },
+    async assets() { const { account, panel, policy } = await assets(); return { account, panel, policy }; },
+    async login({ action, data }) {
+      if (action !== 'login' && action !== 'register') throw Error('Thao tác không hợp lệ.');
+      const r = await api('/api/v1/account/' + action, data);
+      if (typeof r.token !== 'string' || r.token.length > 256) throw Error('Phiên đăng nhập không hợp lệ.');
+      await store.set('token', r.token); owner = null; lease = null;
+      return { ok: true, ...(r.recoveryCode ? { recoveryCode: r.recoveryCode } : {}) };
+    },
+    async reset({ data }) { return api('/api/v1/account/reset-password', data); },
+    async me() {
+      const t = await need();
+      const [info, catalog] = await Promise.all([api('/api/v1/account/me', undefined, t), api('/api/v1/store/config')]);
+      if (!Number.isSafeInteger(info?.user?.id) || info.user.id <= 0 || !catalog?.packages || typeof catalog.packages !== 'object') throw Error('Phản hồi tài khoản Mobile không hợp lệ.');
+      owner = 'ANDROID:' + info.user.id; return { info, catalog };
+    },
+    async logout() {
+      const t = await store.get('token');
+      if (owner) await store.del(sessionKey(owner));
+      await store.del('token'); owner = null; lease = null;
+      if (t) api('/api/v1/account/logout', {}, t).catch(() => {});
+      return { ok: true };
+    },
+    async password({ data }) { const r = await api('/api/v1/account/change-password', data, await need()); await store.del('token'); owner = null; lease = null; return r; },
+    async recovery({ data }) { return api('/api/v1/account/recovery-code', data, await need()); },
+    async orders() { return api('/api/v1/store/direct-checkouts', undefined, await need()); },
+    async checkout({ data }) { return api('/api/v1/store/direct-checkouts', data, await need()); },
+    async authorize({ subject }) {
+      const token = await need();
+      if (!owner) await ops.me();
+      if (subject !== owner) throw Error('Phiên không thuộc tài khoản Mobile đang đăng nhập.');
+      const device = await deviceId(), previous = await store.get(sessionKey(owner));
+      const body = { engineId: 'mobile-v1', machineId: device, machineName: 'Mobile · Safari', appVersion: VERSION, profileCount: 1, supportSyncVersion: 0, toolbarSyncVersion: 0, backgroundSyncVersion: 1 };
+      let result;
+      try { result = await api('/api/v1/device/' + (previous ? 'heartbeat' : 'connect'), body, previous || token); }
+      catch (e) { if (previous && e instanceof ApiError && e.status === 401) result = await api('/api/v1/device/connect', body, token); else throw e; }
+      const next = await verifyLease(result.leaseToken, owner, device);
+      if (result.licenseKey !== owner) throw Error('Phiên trả về không khớp tài khoản Mobile đang đăng nhập.');
+      if (typeof result.deviceToken === 'string' && result.deviceToken.length <= 256) await store.set(sessionKey(owner), result.deviceToken);
+      else if (!previous) throw Error('Thiếu phiên thiết bị Mobile.');
+      lease = next; return { lease: publicLease(next) };
+    },
+    async engine({ channel, observeMs }) {
+      if (!lease) throw Error('Chưa xác thực phiên Mobile.');
+      if (typeof channel !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(channel)) throw Error('Kênh không hợp lệ.');
+      const a = await assets(), engine = await decryptEngine(lease);
+      const source = a.bootstrap.replace('/*__MOBILE_BRIDGE__*/', () => a.bridge).replace('/*__MOBILE_ENGINE__*/', () => engine);
+      return { script: '(()=>{' + source + '\nbootstrap(' + [channel, Date.parse(lease.leaseUntil), observeMs === 8000 ? 8000 : 3000].map(x => JSON.stringify(x)).join(',') + ');})();' };
+    }
+  };
+  document.addEventListener('vltk-host-req-v1', async e => {
+    let q; try { q = JSON.parse(e.detail); } catch { return; }
+    if (!q || typeof q.nonce !== 'string' || q.nonce.length > 64 || !Object.prototype.hasOwnProperty.call(ops, q.op)) return;
+    let reply;
+    try { reply = { nonce: q.nonce, ok: true, result: await ops[q.op](q.args || {}) }; }
+    catch (err) { reply = { nonce: q.nonce, ok: false, error: err instanceof Error ? err.message : 'Không thực hiện được.', status: err?.status, retrySeconds: err?.retrySeconds }; }
+    document.dispatchEvent(new CustomEvent('vltk-host-res-v1', { detail: JSON.stringify(reply) }));
+  });
+  inject({ role: 'top', version: VERSION, stableBase: STABLE_BASE });
 })();
