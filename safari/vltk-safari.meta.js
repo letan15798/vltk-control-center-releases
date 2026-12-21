@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      1.0.2
+// @version      1.0.3
 // @description  VLTK Auto tren Safari iPhone: dang nhap tai khoan Mobile, chay Auto trong game.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*

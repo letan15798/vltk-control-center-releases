@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      1.0.2
+// @version      1.0.3
 // @description  VLTK Auto tren Safari iPhone: dang nhap tai khoan Mobile, chay Auto trong game.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*
@@ -454,7 +454,7 @@ function PAGE(ENV) {
   'use strict';
   if (window.__vltkSafariHostV1) return;
   window.__vltkSafariHostV1 = true;
-  const VERSION = '1.0.2';
+  const VERSION = '1.0.3';
   const STABLE_BASE = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/';
   const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/api/mobile';
   const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-5be2d65b37eeddd7.json';
@@ -474,10 +474,31 @@ function PAGE(ENV) {
   try { if (!gmx && typeof GM_xmlhttpRequest === 'function') gmx = o => GM_xmlhttpRequest(o); } catch { /* ignore */ }
   const hasGMStore = (() => { try { return typeof GM !== 'undefined' && typeof GM.getValue === 'function' && typeof GM.setValue === 'function'; } catch { return false; } })();
   const LS = 'vltk.safari.host.';
+  const storageError = () => Error('Không đọc/lưu được phiên Userscripts. Giữ nguyên dữ liệu, tải lại Safari rồi thử lại; không xóa script hoặc dữ liệu trang.');
+  const persisted = async (k, v) => {
+    if (!hasGMStore) throw storageError();
+    try { await GM.setValue(k, v); if (await GM.getValue(k, null) !== v) throw storageError(); }
+    catch { throw storageError(); }
+  };
   const store = {
-    async get(k) { if (hasGMStore) try { return await GM.getValue(k, null); } catch { /* fall back */ } try { return localStorage.getItem(LS + k); } catch { return null; } },
-    async set(k, v) { if (hasGMStore) try { await GM.setValue(k, v); return; } catch { /* fall back */ } localStorage.setItem(LS + k, v); },
-    async del(k) { if (hasGMStore) try { await (GM.deleteValue ? GM.deleteValue(k) : GM.setValue(k, null)); } catch { /* ignore */ } try { localStorage.removeItem(LS + k); } catch { /* ignore */ } }
+    async get(k) {
+      if (!hasGMStore) throw storageError();
+      let value; try { value = await GM.getValue(k, null); } catch { throw storageError(); }
+      if (value !== null && value !== undefined) return value;
+      // Old releases could write here after a temporary GM error. Recover only the
+      // requested known key; do not rotate a saved device or scan unrelated data.
+      let legacy; try { legacy = localStorage.getItem(LS + k); } catch { return null; }
+      if (legacy === null) return null;
+      const valid = k === 'device' ? /^[A-F0-9]{64}$/.test(legacy) : (k === 'token' || /^session\.ANDROID_\d+$/.test(k)) && legacy.length > 0 && legacy.length <= 256;
+      if (!valid) throw storageError();
+      await persisted(k, legacy); return legacy;
+    },
+    async set(k, v) { await persisted(k, v); },
+    async del(k) {
+      // Existing explicit logout/password flows only. A tombstone prevents an
+      // old localStorage fallback from resurrecting an intentionally ended session.
+      await persisted(k, '');
+    }
   };
   class ApiError extends Error { constructor(m, status, retry) { super(m); this.status = status; this.retrySeconds = retry; } }
   const request = (method, url, { body, token, timeout = 20000 } = {}) => new Promise((resolve, reject) => {
@@ -556,7 +577,11 @@ function PAGE(ENV) {
   let owner = null, lease = null;
   const need = async () => { const t = await store.get('token'); if (!t) throw Error('Đăng nhập Mobile trước.'); return t; };
   const deviceId = async () => {
-    const saved = await store.get('device'); if (typeof saved === 'string' && /^[A-F0-9]{64}$/.test(saved)) return saved;
+    const saved = await store.get('device');
+    if (saved !== null && saved !== undefined) {
+      if (typeof saved === 'string' && /^[A-F0-9]{64}$/.test(saved)) return saved;
+      throw storageError(); // Never silently replace an existing malformed identity.
+    }
     const next = hex(crypto.getRandomValues(new Uint8Array(32))).toUpperCase(); await store.set('device', next); return next;
   };
   const sessionKey = o => 'session.' + o.replace(/[^A-Za-z0-9_-]/g, '_');
