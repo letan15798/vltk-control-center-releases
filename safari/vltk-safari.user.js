@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      1.1.0
+// @version      1.2.0
 // @description  VLTK Auto tren Safari iPhone: dang nhap tai khoan Mobile, chay Auto trong game.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*
@@ -114,7 +114,7 @@ function PAGE(ENV) {
   // ---- state ----
   let signedIn = false, accountCache = null, verifiedLease = null, epoch = 0, inFlight = false;
   let run = null, gameFrame = null, frameId = '', session = '', revision = 0, latestEvent = null, panelReady = false, pendingConfig = null;
-  let refreshTimer, expiryTimer, statusText = 'VLTK Safari ' + VERSION, latestVersion = null, updateBusy = false, loaderUpdateRequired = false;
+  let refreshTimer, expiryTimer, statusText = 'VLTK Safari ' + VERSION, latestVersion = null, updateBusy = false, loaderUpdateRequired = false, updateBlocked = true;
   const RESUME = 'vltk.safari.resume';
 
   // ---- UI ----
@@ -171,7 +171,8 @@ function PAGE(ENV) {
       '\nPhiên Auto: ' + (run ? mode + (frameId ? ' · engine đã phản hồi' : ' · chờ engine') : 'chưa chạy') +
       (latestVersion && newer(latestVersion, VERSION) ? '\nCÓ BẢN MỚI v' + latestVersion + ' → bấm Cập nhật' : '') +
       '\n\n' + statusText + '\n\nKhi Safari ở nền hoặc khóa màn hình, game và Auto tạm dừng. Mở lại Safari để chạy tiếp.';
-    $('#vltk-update').textContent = updateBusy ? 'Đang cập nhật…' : latestVersion && newer(latestVersion, VERSION) ? (loaderUpdateRequired ? 'Cập nhật bộ nạp' : 'Cập nhật & tải lại') : 'Cập nhật';
+    $('#vltk-run').disabled = updateBlocked || updateBusy;
+    $('#vltk-update').textContent = updateBusy ? 'Đang cập nhật…' : latestVersion && newer(latestVersion, VERSION) ? (loaderUpdateRequired ? 'Cập nhật bộ nạp' : 'Cập nhật & dùng tiếp') : updateBlocked ? 'Kiểm tra & dùng tiếp' : 'Cập nhật';
     $('#vltk-update').disabled = updateBusy || !!run;
     $('#vltk-update').title = run ? 'Dừng phiên Auto trước khi cập nhật.' : '';
   };
@@ -182,8 +183,15 @@ function PAGE(ENV) {
     try {
       const result = await host('checkUpdate',{force:force===true});
       latestVersion = result.version; loaderUpdateRequired = result.requiresLoader === true;
-      if (force) setStatus(result.available ? 'Có bản mới v' + result.version + (loaderUpdateRequired ? '. Cần cập nhật bộ nạp qua Userscripts.' : '. Bấm Cập nhật & tải lại khi đã dừng Auto.') : 'Đang dùng bản mới nhất.');
-    } catch (e) { if (force) setStatus(e instanceof Error ? e.message : 'Không kiểm tra được bản mới; bản hiện tại giữ nguyên.'); }
+      updateBlocked = result.available || loaderUpdateRequired;
+      if (updateBlocked) {
+        if (run) halt('Có bản mới bắt buộc. Auto đã dừng; tài khoản và cấu hình được giữ nguyên.');
+        open('game');
+        setStatus('Cần cập nhật v' + result.version + ' trước khi chạy Auto. Bấm ' + (loaderUpdateRequired ? 'Cập nhật bộ nạp.' : 'Cập nhật & dùng tiếp.'));
+      }
+      if (force && !updateBlocked) setStatus('Đang dùng bản mới nhất. Có thể chạy Auto.');
+      return !updateBlocked;
+    } catch (e) { updateBlocked = true; if (run) halt('Chưa xác nhận được bản mới nhất; Auto đã dừng, giữ nguyên dữ liệu.'); open('game'); setStatus('Chưa kiểm tra được cập nhật. Bấm Kiểm tra & dùng tiếp để thử lại. ' + (e instanceof Error ? e.message : '')); return false; }
     renderGame();
   };
   async function installUpdate() {
@@ -194,7 +202,7 @@ function PAGE(ENV) {
       const result = await host('applyUpdate');
       if (result.requiresLoader) { loaderUpdateRequired = true; latestVersion = result.version; window.open(STABLE_USER,'_blank'); setStatus('Bản này cần thay bộ nạp; cập nhật đè VLTK Safari trong Userscripts, không xóa dữ liệu. Nếu tab mới bị chặn, bấm Cập nhật bộ nạp.'); }
       else if (result.updated) { setStatus('Đã kiểm chữ ký và lưu bản mới; đang tải lại game.'); location.reload(); }
-      else { latestVersion = result.version; setStatus('Đang dùng bản mới nhất.'); }
+      else { latestVersion = result.version; updateBlocked = false; setStatus('Đang dùng bản mới nhất. Có thể chạy Auto.'); }
     } finally { updateBusy = false; renderGame(); }
   }
 
@@ -284,6 +292,8 @@ function PAGE(ENV) {
   async function renew(owner) {
     const r = run; if (!r || r.channel !== owner) return; const ticket = epoch;
     try {
+      if (!await checkUpdate(true)) return;
+      if (ticket !== epoch || run?.channel !== owner) return;
       const { lease } = await host('authorize', { subject: r.lease.licenseKey });
       if (ticket !== epoch || run?.channel !== owner) return;
       if (Date.parse(lease.issuedAt) < Date.parse(run.lease.issuedAt)) { armLease(); return; }
@@ -294,6 +304,7 @@ function PAGE(ENV) {
   }
   async function openGame() {
     if (run) { open('auto'); return; }
+    if (!await checkUpdate(true)) throw Error('Cập nhật bản mới trước khi chạy Auto. Tài khoản và cấu hình được giữ nguyên.');
     if (!signedIn) { open('account'); throw Error('Đăng nhập tài khoản Mobile trước khi chạy Auto.'); }
     if (!gameFrame) throw Error('Chưa thấy khung game. Vào nhân vật rồi bấm lại.');
     if (gameFrame.nested) throw Error('Khung game nằm lồng nhiều lớp; bản Safari này chưa hỗ trợ.');
@@ -455,7 +466,7 @@ function PAGE(ENV) {
     if (!r.gm) setStatus('Userscripts chưa cho kết nối mạng. Cài lại script và cho phép quyền.');
     renderGame(); maybeResume();
   }).catch(e => setStatus(e instanceof Error ? e.message : 'Không khởi động được.'));
-  setTimeout(() => void checkUpdate(false), 2500);
+  setTimeout(() => void checkUpdate(true), 2500);
 }
 
 /* Content-world host: owns the account token, device id, network (GM.xmlHttpRequest),
@@ -464,11 +475,11 @@ function PAGE(ENV) {
   'use strict';
   if (window.__vltkSafariHostV1) return;
   window.__vltkSafariHostV1 = true;
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const STABLE_BASE = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/';
   const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/api/mobile';
-  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-5be2d65b37eeddd7.json';
-  const ASSETS_SHA256 = '5be2d65b37eeddd730a84bb979dfa3383821db68a5986f2404a22ba90834aec6';
+  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-27ac518f869b3e68.json';
+  const ASSETS_SHA256 = '27ac518f869b3e68cdc99bf67cf2cb40c0f235e5bbfa9091a1599481f1213f0d';
   const PUBLIC_JWK = {"x":"GTNFNwei2ynBEuupdXC3zs60Z0G1Rdz7H7ZGJHubm0k","y":"4xKefgAUxGIJBprJx7xXhr7Djp_5eHSmVGYia0Pb8F0"};
   const UPDATE_PUBLIC_JWK = {"kty":"EC","crv":"P-256","x":"_oVbvL76zfAsrmG8MXnWL-l0nmxbHceW9jsR4_7tEQM","y":"voybI5wwZTZSs_QgE-DsEtD60HFZNsukWLbWPj6IouQ"};
   const okHost = h => h === 'vltkh5.zalogames.me' || h === 'vltkh5.zagoo.vn' || h.endsWith('.vltkh5.zagoo.vn') || h === 'vltk-h5.z-cdn.me';
@@ -613,6 +624,11 @@ function PAGE(ENV) {
     try{await store.set(CHECKED_UPDATE,JSON.stringify({at:Date.now(),envelope}));}catch{throw Error('Không lưu được thông tin cập nhật; tài khoản và cấu hình giữ nguyên.');}
     return updateSummary(manifest);
   };
+  const requireCurrentAssets = async () => {
+    // The existing page check/heartbeat supplies the candidate; refresh before authorizing.
+    const state=await checkAssetsUpdate(true);
+    if(state.available||state.requiresLoader)throw Error('Cập nhật v'+state.version+' trước khi chạy Auto. Giữ nguyên tài khoản và cấu hình.');
+  };
   const applyAssetsUpdate = async () => {
     if(!updateConsentUntil||performance.now()>updateConsentUntil)throw Error('Bấm nút Cập nhật trong tab Game để áp dụng bản mới.');
     updateConsentUntil=0;
@@ -701,6 +717,7 @@ function PAGE(ENV) {
     async orders() { return api('/api/v1/store/direct-checkouts', undefined, await need()); },
     async checkout({ data }) { return api('/api/v1/store/direct-checkouts', data, await need()); },
     async authorize({ subject }) {
+      await requireCurrentAssets();
       const token = await need();
       if (!owner) await ops.me();
       if (subject !== owner) throw Error('Phiên không thuộc tài khoản Mobile đang đăng nhập.');
@@ -716,6 +733,9 @@ function PAGE(ENV) {
       lease = next; return { lease: publicLease(next) };
     },
     async engine({ channel, observeMs }) {
+      if(!candidate)throw Error('Kiểm tra cập nhật trước khi chạy Auto.');
+      const state=await updateSummary(candidate.manifest);
+      if(state.available||state.requiresLoader)throw Error('Cập nhật bản mới trước khi chạy Auto.');
       if (!lease) throw Error('Chưa xác thực phiên Mobile.');
       if (typeof channel !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(channel)) throw Error('Kênh không hợp lệ.');
       const a = await assets(), engine = await decryptEngine(lease);
