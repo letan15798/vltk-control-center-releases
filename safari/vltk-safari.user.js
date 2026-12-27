@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      1.2.0
+// @version      1.4.0
 // @description  VLTK Auto tren Safari iPhone: dang nhap tai khoan Mobile, chay Auto trong game.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*
@@ -414,6 +414,10 @@ function PAGE(ENV) {
       setTimeout(() => accountWin()?.resetMobileAccount?.(), 100); return result;
     }
     if (name === 'recovery') return host('recovery', { data });
+    if (name === 'releaseMachine') {
+      halt('Đang đổi thiết bị. Phiên Auto trên máy này đã dừng; cấu hình được giữ nguyên.');
+      const result=await host('releaseMachine',{data});accountCache=null;verifiedLease=null;renderGame();return result;
+    }
     if (name === 'orders') return host('orders');
     if (name === 'checkout') return host('checkout', { data });
     if (name === 'refresh') { if (run) await renew(run.channel); return accountSnapshot(true); }
@@ -475,11 +479,11 @@ function PAGE(ENV) {
   'use strict';
   if (window.__vltkSafariHostV1) return;
   window.__vltkSafariHostV1 = true;
-  const VERSION = '1.2.0';
+  const VERSION = '1.4.0';
   const STABLE_BASE = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/';
   const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/api/mobile';
-  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-27ac518f869b3e68.json';
-  const ASSETS_SHA256 = '27ac518f869b3e68cdc99bf67cf2cb40c0f235e5bbfa9091a1599481f1213f0d';
+  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-b0789cc7a02b973c.json';
+  const ASSETS_SHA256 = 'b0789cc7a02b973ce6ccea36ae81fb601f909eecf88364bbb355423a87caa3ac';
   const PUBLIC_JWK = {"x":"GTNFNwei2ynBEuupdXC3zs60Z0G1Rdz7H7ZGJHubm0k","y":"4xKefgAUxGIJBprJx7xXhr7Djp_5eHSmVGYia0Pb8F0"};
   const UPDATE_PUBLIC_JWK = {"kty":"EC","crv":"P-256","x":"_oVbvL76zfAsrmG8MXnWL-l0nmxbHceW9jsR4_7tEQM","y":"voybI5wwZTZSs_QgE-DsEtD60HFZNsukWLbWPj6IouQ"};
   const okHost = h => h === 'vltkh5.zalogames.me' || h === 'vltkh5.zagoo.vn' || h.endsWith('.vltkh5.zagoo.vn') || h === 'vltk-h5.z-cdn.me';
@@ -534,7 +538,7 @@ function PAGE(ENV) {
         ontimeout: () => reject(Error('Kết nối quá thời gian. Thử lại bằng tay.')) });
     } catch { reject(Error('Không kết nối được máy chủ.')); }
   });
-  const PATHS = /^\/api\/v1\/(account\/(register|login|reset-password|change-password|recovery-code|me|logout)|store\/(config|direct-checkouts)|device\/(connect|heartbeat))$/;
+  const PATHS = /^\/api\/v1\/(account\/(register|login|reset-password|change-password|recovery-code|release-machine|me|logout)|store\/(config|direct-checkouts)|device\/(connect|heartbeat))$/;
   const api = async (path, body, token) => {
     if (!PATHS.test(path)) throw Error('API không được phép.');
     const r = await request(body === undefined ? 'GET' : 'POST', API + path, { body, token });
@@ -674,7 +678,9 @@ function PAGE(ENV) {
     } finally { plain.fill(0); }
   };
   // ---- host state ----
-  let owner = null, lease = null;
+  let owner = null, lease = null, sessionGeneration=0, deviceChanging=false;
+  let sessionCommit=Promise.resolve();
+  const commitDevice=fn=>{const result=sessionCommit.then(fn);sessionCommit=result.catch(()=>{});return result;};
   const need = async () => { const t = await store.get('token'); if (!t) throw Error('Đăng nhập Mobile trước.'); return t; };
   const deviceId = async () => {
     const saved = await store.get('device');
@@ -692,6 +698,7 @@ function PAGE(ENV) {
     async applyUpdate() { return applyAssetsUpdate(); },
     async assets() { const { account, panel, policy } = await assets(); return { account, panel, policy }; },
     async login({ action, data }) {
+      sessionGeneration++;
       if (action !== 'login' && action !== 'register') throw Error('Thao tác không hợp lệ.');
       const r = await api('/api/v1/account/' + action, data);
       if (typeof r.token !== 'string' || r.token.length > 256) throw Error('Phiên đăng nhập không hợp lệ.');
@@ -706,31 +713,46 @@ function PAGE(ENV) {
       owner = 'ANDROID:' + info.user.id; return { info, catalog };
     },
     async logout() {
+      sessionGeneration++;
       const t = await store.get('token');
-      if (owner) await store.del(sessionKey(owner));
+      if (owner) {const previousOwner=owner;await commitDevice(()=>store.del(sessionKey(previousOwner)));}
       await store.del('token'); owner = null; lease = null;
       if (t) api('/api/v1/account/logout', {}, t).catch(() => {});
       return { ok: true };
     },
-    async password({ data }) { const r = await api('/api/v1/account/change-password', data, await need()); await store.del('token'); owner = null; lease = null; return r; },
+    async password({ data }) { sessionGeneration++;const r = await api('/api/v1/account/change-password', data, await need()); await store.del('token'); owner = null; lease = null; return r; },
+    async releaseMachine({data}) {
+      if(deviceChanging)throw Error('Đang đổi thiết bị.');
+      deviceChanging=true;const ticket=++sessionGeneration;
+      try{const t=await need();if(!owner)await ops.me();const previousOwner=owner;
+        const result=await api('/api/v1/account/release-machine',data,t);
+        if(ticket!==sessionGeneration)throw Error('Phiên tài khoản đã thay đổi.');
+        await commitDevice(async()=>{if(ticket!==sessionGeneration)throw Error('Phiên tài khoản đã thay đổi.');if(previousOwner)await store.del(sessionKey(previousOwner));lease=null;});return result;
+      }finally{deviceChanging=false;}
+    },
     async recovery({ data }) { return api('/api/v1/account/recovery-code', data, await need()); },
     async orders() { return api('/api/v1/store/direct-checkouts', undefined, await need()); },
     async checkout({ data }) { return api('/api/v1/store/direct-checkouts', data, await need()); },
     async authorize({ subject }) {
+      if(deviceChanging)throw Error('Đang đổi thiết bị.');const ticket=sessionGeneration;
       await requireCurrentAssets();
       const token = await need();
       if (!owner) await ops.me();
       if (subject !== owner) throw Error('Phiên không thuộc tài khoản Mobile đang đăng nhập.');
-      const device = await deviceId(), previous = await store.get(sessionKey(owner));
+      const authorizedOwner=owner,device = await deviceId(), previous = await store.get(sessionKey(authorizedOwner));
       const body = { engineId: 'mobile-v1', machineId: device, machineName: 'Mobile · Safari', appVersion: (await selectAssets()).manifest.version, profileCount: 1, supportSyncVersion: 0, toolbarSyncVersion: 0, backgroundSyncVersion: 1 };
       let result;
       try { result = await api('/api/v1/device/' + (previous ? 'heartbeat' : 'connect'), body, previous || token); }
       catch (e) { if (previous && e instanceof ApiError && e.status === 401) result = await api('/api/v1/device/connect', body, token); else throw e; }
-      const next = await verifyLease(result.leaseToken, owner, device);
-      if (result.licenseKey !== owner) throw Error('Phiên trả về không khớp tài khoản Mobile đang đăng nhập.');
-      if (typeof result.deviceToken === 'string' && result.deviceToken.length <= 256) await store.set(sessionKey(owner), result.deviceToken);
-      else if (!previous) throw Error('Thiếu phiên thiết bị Mobile.');
-      lease = next; return { lease: publicLease(next) };
+      const next = await verifyLease(result.leaseToken, authorizedOwner, device);
+      if(deviceChanging||ticket!==sessionGeneration)throw Error('Phiên thiết bị đã thay đổi.');
+      if (result.licenseKey !== authorizedOwner) throw Error('Phiên trả về không khớp tài khoản Mobile đang đăng nhập.');
+      await commitDevice(async()=>{
+        if(deviceChanging||ticket!==sessionGeneration||owner!==authorizedOwner)throw Error('Phiên thiết bị đã thay đổi.');
+        if (typeof result.deviceToken === 'string' && result.deviceToken.length <= 256) await store.set(sessionKey(authorizedOwner), result.deviceToken);
+        else if (!previous) throw Error('Thiếu phiên thiết bị Mobile.');
+        if(deviceChanging||ticket!==sessionGeneration)throw Error('Phiên thiết bị đã thay đổi.');lease=next;
+      });return { lease: publicLease(next) };
     },
     async engine({ channel, observeMs }) {
       if(!candidate)throw Error('Kiểm tra cập nhật trước khi chạy Auto.');
