@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      1.4.0
+// @version      1.5.1
 // @description  VLTK Auto tren Safari iPhone: dang nhap tai khoan Mobile, chay Auto trong game.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*
@@ -106,6 +106,11 @@ function PAGE(ENV) {
   const cleanConfig = source => {
     const clean = Object.fromEntries(Object.entries(source).filter(([key]) => UI.policy.configKeys.includes(key)));
     if (JSON.stringify(clean).length > 131072) throw Error('Cấu hình quá lớn.'); return clean;
+  };
+  const persistTicketBudget = (owner,event) => {
+    const key=event.settingKey,n=event.remaining;
+    if(!['tuTuongTickets','quangMinhDinhTickets','moVeThienBaoKhoTickets','khieuChienTinhNghiaTickets'].includes(key)||!Number.isSafeInteger(n)||n<0||(['tuTuongTickets','quangMinhDinhTickets'].includes(key)&&n>10))return;
+    const saved=cleanConfig(loadConfig(owner));saved[key]=n;localStorage.setItem(configKey(owner),JSON.stringify(saved));
   };
   const OPTIONS_KEY = 'vltk.safari.options';
   const loadOptions = () => { try { const o = JSON.parse(localStorage.getItem(OPTIONS_KEY) || '{}'); return { eco: o.eco === true, measure: false, alerts: false }; } catch { return { eco: false, measure: false, alerts: false }; } };
@@ -352,7 +357,10 @@ function PAGE(ENV) {
           latestEvent = event;
           if (!pendingConfig) setStatus(event.paused ? 'Engine xác nhận Auto đang tạm dừng.' : acknowledged ? 'Engine đã nhận cấu hình • Kết quả từng tác vụ ở tab Auto.' : 'Engine đã phản hồi snapshot • Chọn tác vụ ở tab Auto.');
         }
-        if (frameId === m.frame) emit(event);
+        if (frameId === m.frame) {
+          if(event.type==='TICKET_BUDGET_PROGRESS')persistTicketBudget(r.owner,event);
+          emit(event);
+        }
       } else if (m.type === 'mobile-reconnect-result' && m.frame === frameId) setStatus(m.result === 'sent' ? 'Đã gửi yêu cầu kết nối lại; chờ phản hồi game.' : m.result === 'connecting' ? 'Game đang kết nối.' : 'Chưa gửi được yêu cầu kết nối lại.');
       else if (m.type === 'command' && m.frame === frameId && ['rejected', 'failed'].includes(m.state)) setStatus('Engine từ chối lệnh. Xem trạng thái ở tab Auto.');
     } catch { if (run && Date.parse(run.lease.leaseUntil) <= Date.now()) halt('Phiên Mobile hết hạn. Auto đã dừng.'); }
@@ -479,11 +487,11 @@ function PAGE(ENV) {
   'use strict';
   if (window.__vltkSafariHostV1) return;
   window.__vltkSafariHostV1 = true;
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.1';
   const STABLE_BASE = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/';
   const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/api/mobile';
-  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-b0789cc7a02b973c.json';
-  const ASSETS_SHA256 = 'b0789cc7a02b973ce6ccea36ae81fb601f909eecf88364bbb355423a87caa3ac';
+  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-4591f7ac2f897cc2.json';
+  const ASSETS_SHA256 = '4591f7ac2f897cc2336e9c0f5e17e206e4b3b676d693c6c923d4bd7129119ac0';
   const PUBLIC_JWK = {"x":"GTNFNwei2ynBEuupdXC3zs60Z0G1Rdz7H7ZGJHubm0k","y":"4xKefgAUxGIJBprJx7xXhr7Djp_5eHSmVGYia0Pb8F0"};
   const UPDATE_PUBLIC_JWK = {"kty":"EC","crv":"P-256","x":"_oVbvL76zfAsrmG8MXnWL-l0nmxbHceW9jsR4_7tEQM","y":"voybI5wwZTZSs_QgE-DsEtD60HFZNsukWLbWPj6IouQ"};
   const okHost = h => h === 'vltkh5.zalogames.me' || h === 'vltkh5.zagoo.vn' || h.endsWith('.vltkh5.zagoo.vn') || h === 'vltk-h5.z-cdn.me';
