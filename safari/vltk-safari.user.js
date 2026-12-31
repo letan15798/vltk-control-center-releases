@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VLTK Safari
 // @namespace    vn.vltk.mobile.safari
-// @version      1.5.1
+// @version      1.6.0
 // @description  VLTK Auto tren Safari iPhone: dang nhap tai khoan Mobile, chay Auto trong game.
 // @match        https://vltkh5.zalogames.me/*
 // @match        https://vltkh5.zagoo.vn/*
@@ -196,7 +196,7 @@ function PAGE(ENV) {
       }
       if (force && !updateBlocked) setStatus('Đang dùng bản mới nhất. Có thể chạy Auto.');
       return !updateBlocked;
-    } catch (e) { updateBlocked = true; if (run) halt('Chưa xác nhận được bản mới nhất; Auto đã dừng, giữ nguyên dữ liệu.'); open('game'); setStatus('Chưa kiểm tra được cập nhật. Bấm Kiểm tra & dùng tiếp để thử lại. ' + (e instanceof Error ? e.message : '')); return false; }
+    } catch (e) { updateBlocked = true; if (run && Date.parse(run.lease.leaseUntil) > Date.now()) return true; open('game'); setStatus('Chưa kiểm tra được cập nhật. Bấm Kiểm tra & dùng tiếp để thử lại. ' + (e instanceof Error ? e.message : '')); return false; }
     renderGame();
   };
   async function installUpdate() {
@@ -305,7 +305,15 @@ function PAGE(ENV) {
       if (accessMode(lease) !== accessMode(r.lease)) { halt('Quyền Mobile đã đổi. Bấm Chạy Auto để áp dụng quyền mới.'); return; }
       verifiedLease = lease; run = { ...run, lease, clock: Date.now(), monotonic: performance.now() };
       post({ channel: owner, kind: 'renew', until: Date.parse(lease.leaseUntil) }); armLease(); renderGame();
-    } catch { if (ticket === epoch && run?.channel === owner) halt('Không gia hạn được phiên Mobile. Auto đã dừng; kiểm tra mạng rồi bấm Chạy Auto.'); }
+    } catch (e) {
+      if (ticket !== epoch || run?.channel !== owner) return;
+      if ([401,403,409,426].includes(e?.status) || Date.parse(run.lease.leaseUntil) <= Date.now()) {
+        halt('Phiên xác thực hết hạn; Auto đã dừng. Giữ nguyên game và tài khoản.'); return;
+      }
+      setStatus('Chưa gia hạn được phiên; giữ Auto trong hạn xác thực và thử lại sau.');
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => void renew(owner), Math.max(1000, Math.min(30000, Date.parse(run.lease.leaseUntil) - Date.now())));
+    }
   }
   async function openGame() {
     if (run) { open('auto'); return; }
@@ -487,11 +495,11 @@ function PAGE(ENV) {
   'use strict';
   if (window.__vltkSafariHostV1) return;
   window.__vltkSafariHostV1 = true;
-  const VERSION = '1.5.1';
+  const VERSION = '1.6.0';
   const STABLE_BASE = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/';
   const API = 'https://vltk-commercial.vltk-commercial-backend.workers.dev/api/mobile';
-  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-4591f7ac2f897cc2.json';
-  const ASSETS_SHA256 = '4591f7ac2f897cc2336e9c0f5e17e206e4b3b676d693c6c923d4bd7129119ac0';
+  const ASSETS_URL = 'https://raw.githubusercontent.com/letan15798/vltk-control-center-releases/main/safari/assets/vltk-safari-assets-98d3a87692aa8009.json';
+  const ASSETS_SHA256 = '98d3a87692aa8009bc9ae3144e34f83394ecb21386762a0623e82baf24012c43';
   const PUBLIC_JWK = {"x":"GTNFNwei2ynBEuupdXC3zs60Z0G1Rdz7H7ZGJHubm0k","y":"4xKefgAUxGIJBprJx7xXhr7Djp_5eHSmVGYia0Pb8F0"};
   const UPDATE_PUBLIC_JWK = {"kty":"EC","crv":"P-256","x":"_oVbvL76zfAsrmG8MXnWL-l0nmxbHceW9jsR4_7tEQM","y":"voybI5wwZTZSs_QgE-DsEtD60HFZNsukWLbWPj6IouQ"};
   const okHost = h => h === 'vltkh5.zalogames.me' || h === 'vltkh5.zagoo.vn' || h.endsWith('.vltkh5.zagoo.vn') || h === 'vltk-h5.z-cdn.me';
